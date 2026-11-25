@@ -229,6 +229,26 @@ eigen_GPU_batch.hpp:
    :: Deafault numTH = 32*8;
   Note numTH must be multiple of 32.
 
+complex Hermitian (see 1b):
+  Complex values double the register footprint.  On the AMD MI100 the
+  default launch bound (1024 threads) caps a kernel at 128 registers and
+  complex double then spills 350-1100 bytes/lane to scratch.  On HIP the
+  complex-double kernels therefore use __launch_bounds__(WARP_GPU_SIZE*8)
+  (registers up to 256, occupancy 2) by default: about 1.3-1.6x faster on
+  the MI100 for N >= 32.  The same bound slowed real and complex-float
+  kernels by up to 40% at some sizes, so it is selected per scalar type
+  (eigen_lb<T> in eigen_GPU_batch.cu).  Switches, passed e.g. with
+  'make EXTRA_OPT="-DEIGENG_NO_LB"' (Makefile_hip/Makefile_cuda):
+    -DEIGENG_NO_LB              no launch-bounds attribute on any kernel
+    -DEIGENG_NO_CPLX_LB         no bound for complex double either
+    -DEIGENG_LAUNCH_BOUNDS=<n>  force the bound <n> on ALL types (experiments;
+                                n >= WARP_GPU_SIZE*8)
+    -DEIGENG_CPLX_BLK_I/J=<n>   hhtr2sy_tiled.hpp block sizes, complex only
+    -DEIGENG_CPLX_BLK_J/K/M=<n> hhsy2tr.hpp block sizes, complex only
+  Check the register use with the -Rpass-analysis=kernel-resource-usage
+  remarks printed when eigen_GPU_batch.cu is compiled (ScratchSize, VGPRs,
+  AGPRs, Occupancy).  Tuned on gfx908 only.
+
 common:
   #pragma unroll
   #pragma unroll 1
