@@ -323,6 +323,38 @@ Makefile:
   unitary eigenvectors, sorting, padded leading dimensions, and that poisoned
   lower triangles are not read.
 
+  Public API summary (Metal C/C++):
+
+    // Real symmetric float
+    eigen_GPU_batch_FP(L, nm, n, m, a, w, workspace, NULL);
+
+    // Complex Hermitian float
+    eigen_GPU_batch_CP(L, nm, n, m, a_complex, w, complex_workspace, NULL);
+
+    // C++ workspace query used by both routines
+    eigen_GPU_batch_BufferSize(L, nm, n, m, a, w, &lwork);
+
+  Asynchronous execution is currently available for the staged real-float
+  solver:
+
+    gpuJob_t job = eigen_GPU_batch_FP_staged_async(
+        L, nm, n, m, a, w);
+    // CPU work may overlap here.
+    int status = eigen_GPU_batch_wait(job);
+
+  The caller must keep `a`, `w`, and the allocated workspace valid until
+  `eigen_GPU_batch_wait` returns. A NULL async result means submission was
+  unavailable, for example because all four staged buffer bundles were busy.
+  The async result buffers and eigenvectors are written by wait; they must not
+  be read before wait completes.
+
+  Metal limitations:
+    * real float and complex Hermitian float only
+    * N <= 512
+    * host-visible input/output buffers; synchronous calls copy to Metal
+    * async submission currently supports the staged real-float path only
+    * no double, half, or complex-double implementation
+
   Compare the batched Metal call with Accelerate/LAPACK using:
 
     make -f Makefile_metal bench
