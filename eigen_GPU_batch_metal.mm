@@ -37,6 +37,29 @@ static id<MTLComputePipelineState> backtransform_parallel_pipeline;
 static std::once_flag metal_init_flag;
 static NSError *metal_error;
 
+float jacobi_tolerance(const char *name, const float default_multiplier)
+{
+  const char *value = std::getenv(name);
+  if (value == nullptr) return default_multiplier * __FLT_EPSILON__;
+  char *end = nullptr;
+  const double multiplier = std::strtod(value, &end);
+  if (end == value || *end != '\0' || multiplier <= 0.0) {
+    return default_multiplier * __FLT_EPSILON__;
+  }
+  return static_cast<float>(multiplier) * __FLT_EPSILON__;
+}
+
+uint32_t jacobi_sweeps(const char *name, const uint32_t default_sweeps = 32)
+{
+  const char *value = std::getenv(name);
+  if (value == nullptr) return default_sweeps;
+  char *end = nullptr;
+  const long sweeps = std::strtol(value, &end, 10);
+  if (end == value || *end != '\0' || sweeps < 1 || sweeps > 1024)
+    return default_sweeps;
+  return static_cast<uint32_t>(sweeps);
+}
+
 struct staged_buffer_bundle {
   int L = 0;
   int nm = 0;
@@ -884,8 +907,8 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
       static_cast<uint32_t>(nm),
       static_cast<uint32_t>(n),
       static_cast<uint32_t>(m),
-      256,
-      16.0f * __FLT_EPSILON__
+      jacobi_sweeps("EIGENG_METAL_REAL_SWEEPS"),
+      jacobi_tolerance("EIGENG_METAL_REAL_TOL", 8.0f)
   };
   const bool reuse = jacobi_buffers.L == L && jacobi_buffers.nm == nm &&
                      jacobi_buffers.n == n && jacobi_buffers.m == m &&
@@ -1003,7 +1026,8 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
   } params = {
       static_cast<uint32_t>(L), static_cast<uint32_t>(nm),
       static_cast<uint32_t>(n), static_cast<uint32_t>(m),
-      256, 16.0f * __FLT_EPSILON__};
+      jacobi_sweeps("EIGENG_METAL_COMPLEX_SWEEPS"),
+      jacobi_tolerance("EIGENG_METAL_COMPLEX_TOL", 4.0f)};
   id<MTLBuffer> parameters = [device
       newBufferWithBytes:&params length:sizeof(params)
                  options:MTLResourceStorageModeShared];

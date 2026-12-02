@@ -649,6 +649,16 @@ static int run_complex_test()
 }
 
 
+static int run_jacobi_tuning()
+{
+  std::puts("Jacobi tuning uses environment variables:");
+  std::puts("  EIGENG_METAL_REAL_TOL / _SWEEPS");
+  std::puts("  EIGENG_METAL_COMPLEX_TOL / _SWEEPS");
+  std::puts("Run this target once per candidate and compare output/time.");
+  setenv("EIGENG_METAL_CUTOFF", "513", 1);
+  return run_complex_test();
+}
+
 static int run_async_pool_test()
 {
   struct async_case {
@@ -733,6 +743,8 @@ int main(int argc, char **argv)
     return run_stress_test();
   if (argc == 2 && std::string(argv[1]) == "complex")
     return run_complex_test();
+  if (argc == 2 && std::string(argv[1]) == "tune-jacobi")
+    return run_jacobi_tuning();
   const bool staged = argc == 2 && std::string(argv[1]) == "staged";
   const bool async = argc == 2 && std::string(argv[1]) == "async";
 

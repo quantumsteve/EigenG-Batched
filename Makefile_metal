@@ -91,6 +91,9 @@ stress: a.out-metal
 test-complex: a.out-metal
 	./a.out-metal complex
 
+tune-jacobi: a.out-metal
+	/usr/bin/time -p ./a.out-metal tune-jacobi
+
 check: test test-staged test-async test-async-pool test-routing probe stress \
 	test-complex
 
@@ -104,4 +107,4 @@ clean:
 		$(METALLIB) $(LIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
-	bench-crossover bench-warm stress test-complex test-routing probe check clean
+	bench-crossover bench-warm stress test-complex tune-jacobi test-routing probe check clean
