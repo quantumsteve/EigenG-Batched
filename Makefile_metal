@@ -84,6 +84,8 @@ bench-warm: a.out-metal
 stress: a.out-metal
 	./a.out-metal stress
 
+check: test test-staged test-async test-async-pool test-routing probe stress
+
 clean:
 	rm -f a.out-metal main_metal.o eigen_GPU_batch_metal.o \
 		eigen_householder_probe eigen_householder_probe.o \
@@ -92,5 +94,5 @@ clean:
 		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
 		$(METALLIB) $(LIB)
 
-.PHONY: all test test-staged test-async test-async-pool bench bench-staged bench-crossover bench-warm stress \
-	test-routing probe clean
+.PHONY: all test test-staged test-async test-async-pool bench bench-staged \
+	bench-crossover bench-warm stress test-routing probe check clean

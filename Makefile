@@ -51,3 +51,7 @@ bench-warm:
 stress:
 	make -f $(MAKEFILE) stress
 
+check:
+	make -f $(MAKEFILE) test test-staged test-async test-async-pool \
+		test-routing probe stress
+

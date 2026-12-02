@@ -303,13 +303,17 @@ Makefile:
     make TARGET=METAL
     ./a.out-metal
 
-  For N < 128, the implementation is a cyclic-Jacobi solve with one Metal
-  threadgroup per matrix. Larger matrices use Accelerate's sye(v) LAPACK path
-  through the same API, avoiding the current large-matrix Jacobi performance
-  cliff. The implementation supports N <= 512 and computes all
+  Run the complete correctness, routing, async, probe, and stress matrix with:
+
+    make TARGET=METAL check
+
+  The backend selects among a cyclic-Jacobi Metal solver, a staged
+  Householder/QL Metal solver, and Accelerate LAPACK. Without overrides,
+  staged Metal is selected for N<=32 with L>=64, 33<=N<=64 with L>=32, and
+  65<=N<=128 with L>=8. Small batches use Metal Jacobi below N=128 and
+  Accelerate at N>=128. The implementation supports N <= 512 and computes all
   eigenvalues/eigenvectors in ascending eigenvalue order. The matrix must be
-  symmetric. For custom test or application launches, EIGENG_METAL_LIB can
-  select the compiled metallib path.
+  symmetric. EIGENG_METAL_LIB selects a custom compiled metallib path.
 
   Compare the batched Metal call with Accelerate/LAPACK using:
 
@@ -328,8 +332,8 @@ Makefile:
   with `make TARGET=METAL test-staged`; it uses separate buffers for reflector
   state, d/e, QL state, and eigenvectors.
   Set `EIGENG_METAL_CUTOFF=N` to use the staged Metal solver at that matrix
-  size and above. The default remains 513, preserving Accelerate for
-  N >= 128; values 128..512 select staged Metal for larger matrices.
+  size and above, or `EIGENG_METAL_MIN_BATCH=L` to require a minimum batch.
+  Setting either variable disables automatic routing for that process.
   Compare both implementations with `make TARGET=METAL bench-staged`.
   Use `EIGENG_METAL_PROFILE=1` to print GPU and wall time for the staged
   Householder, QL, and back-transform passes. The first profile showed QL as
@@ -350,15 +354,12 @@ Makefile:
   ill-scaled, and padded-leading-dimension matrices through automatic routing.
   `eigen_GPU_batch_FP_staged_async` returns an opaque gpuJob_t for staged
   submissions; pass it to `eigen_GPU_batch_wait` before reading results. The
-  The runtime maintains up to four reusable staged buffer bundles, allowing
+  runtime maintains up to four reusable staged buffer bundles, allowing
   concurrent same-shape or different-shape jobs. Validate overlap with
   `make TARGET=METAL test-async` and concurrent pooling with
   `make TARGET=METAL test-async-pool`.
-  Without overrides, the backend now selects staged Metal automatically for
-  N<=32/L>=64, N<=64/L>=32, and N<=128/L>=8. Explicit environment cutoff and
-  minimum-batch settings replace that automatic policy.
-  The staged runtime caches one Metal buffer bundle for the last exact
-  (L, nm, N) workload, avoiding repeated Metal allocations for iterative solves.
+  The staged runtime reuses exact-shape (L, nm, N) bundles, avoiding repeated
+  Metal allocations for iterative solves.
   Production staged kernels are isolated in eigen_GPU_batch_staged.metal.
   Serial/parallel comparison symbols are compiled only for the probe test.
   The Jacobi runtime uses the same exact-shape reuse strategy. Run
@@ -367,8 +368,9 @@ Makefile:
   An initial benchmark on an Apple M5 Pro (20-core GPU) showed speedups for
   N=4..64 around 1.98x..7.12x, with parity around N=128 and larger.
   These figures include the current per-call Metal buffer allocation and
-  host/device transfers. The Accelerate cutoff keeps large matrices from using
-  the slower Jacobi kernel while its GPU replacement is developed.
+  host/device transfers. Automatic routing retains Accelerate for large and
+  small-batch cases while using Metal where measured batch throughput is
+  competitive.
 
 
 7. COPYRIGHT and LICENCING
