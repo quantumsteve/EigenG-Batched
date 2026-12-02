@@ -648,6 +648,58 @@ static int run_complex_test()
   return failed ? 1 : 0;
 }
 
+static int run_complex_benchmark()
+{
+  struct benchmark_case {
+    int n;
+    int batch;
+  };
+  constexpr benchmark_case cases[] = {
+      {4, 1024}, {8, 512}, {16, 256}, {32, 64},
+      {64, 16}, {128, 4}};
+  std::mt19937 generator(8675309);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  std::puts("complex Hermitian Jacobi benchmark (5 samples, best time)");
+
+  for (const benchmark_case &test : cases) {
+    const int nm = test.n + (test.n & 1);
+    std::vector<complex> input(
+        static_cast<size_t>(test.batch) * nm * test.n);
+    for (int id = 0; id < test.batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * test.n;
+      for (int col = 0; col < test.n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          const complex value = {
+              distribution(generator),
+              row == col ? 0.0f : distribution(generator)};
+          input[offset + row + static_cast<size_t>(col) * nm] = value;
+          input[offset + col + static_cast<size_t>(row) * nm] =
+              complex_conjugate(value);
+        }
+      }
+    }
+    double best = 1.0e100;
+    for (int sample = 0; sample < 5; ++sample) {
+      std::vector<complex> matrix = input;
+      std::vector<float> values(
+          static_cast<size_t>(test.batch) * test.n);
+      size_t workspace_size = 0;
+      eigen_GPU_batch_CP(test.batch, nm, test.n, test.n, matrix.data(),
+          reinterpret_cast<float *>(&workspace_size), nullptr, nullptr);
+      std::vector<complex> workspace(workspace_size / sizeof(complex));
+      const auto start = std::chrono::steady_clock::now();
+      eigen_GPU_batch_CP(test.batch, nm, test.n, test.n, matrix.data(),
+                         values.data(), workspace.data(), nullptr);
+      best = std::min(best,
+          std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - start).count());
+    }
+    std::printf("N=%3d L=%4d time=%.6fs\n",
+                test.n, test.batch, best);
+  }
+  return 0;
+}
+
 
 static int run_jacobi_tuning()
 {
@@ -745,6 +797,8 @@ int main(int argc, char **argv)
     return run_complex_test();
   if (argc == 2 && std::string(argv[1]) == "tune-jacobi")
     return run_jacobi_tuning();
+  if (argc == 2 && std::string(argv[1]) == "bench-complex")
+    return run_complex_benchmark();
   const bool staged = argc == 2 && std::string(argv[1]) == "staged";
   const bool async = argc == 2 && std::string(argv[1]) == "async";
 

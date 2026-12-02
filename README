@@ -389,6 +389,9 @@ Makefile:
   QL now uses 256 threads through N=256 and 512 threads for larger matrices.
   At N=512 it performs 843 sweeps and 226,271 rotations; adaptive width reduced
   QL GPU time to about 106 ms and total staged time to about 186 ms.
+  Complex Jacobi uses 64 threads and writes only the referenced upper
+  triangle. This reduced representative N=128/L=4 time from about 62 ms to
+  38 ms, while preserving complex residual and unitarity tests.
   `EIGENG_METAL_MIN_BATCH` limits staged Metal to sufficiently large batches.
   `make TARGET=METAL bench-crossover` compares Jacobi, staged Metal, and
   Accelerate. The measured crossover favors staged Metal at N=32/L=64 and

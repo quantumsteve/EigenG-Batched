@@ -31,7 +31,7 @@ kernel void eigen_GPU_batch_CP_metal(
     uint lane [[thread_position_in_threadgroup]])
 {
   if (group_id >= params.L) return;
-  constexpr uint THREADS = 32;
+  constexpr uint THREADS = 64;
   const uint n = params.n;
   const uint nm = params.nm;
   threadgroup float reduction[THREADS];
@@ -98,7 +98,6 @@ kernel void eigen_GPU_batch_CP_metal(
           a[q + size_t(q) * nm] = float2(
               s*s*app + 2.0f*c*s*magnitude + c*c*aqq, 0.0f);
           a[p + size_t(q) * nm] = float2(0.0f, 0.0f);
-          a[q + size_t(p) * nm] = float2(0.0f, 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_device);
 

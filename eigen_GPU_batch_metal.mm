@@ -1042,7 +1042,7 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
   [encoder setBuffer:vectors offset:0 atIndex:2];
   [encoder setBuffer:parameters offset:0 atIndex:3];
   [encoder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
-         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
   [encoder endEncoding];
   [command commit];
   [command waitUntilCompleted];
