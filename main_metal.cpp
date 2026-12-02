@@ -49,6 +49,72 @@ static float orthogonality(const std::vector<float> &vectors, int nm, int n)
   return maximum;
 }
 
+using complex = gpuFloatComplex;
+
+static complex complex_multiply(complex x, complex y)
+{
+  return {x.x * y.x - x.y * y.y, x.x * y.y + x.y * y.x};
+}
+
+static complex complex_add(complex x, complex y)
+{
+  return {x.x + y.x, x.y + y.y};
+}
+
+static complex complex_conjugate(complex x)
+{
+  return {x.x, -x.y};
+}
+
+static float complex_magnitude(complex x)
+{
+  return std::hypot(x.x, x.y);
+}
+
+static float complex_residual(const std::vector<complex> &matrix,
+                              const std::vector<complex> &vectors,
+                              const std::vector<float> &values,
+                              int nm, int n)
+{
+  float maximum = 0.0f;
+  for (int col = 0; col < n; ++col) {
+    for (int row = 0; row < n; ++row) {
+      complex actual = {0.0f, 0.0f};
+      for (int k = 0; k < n; ++k) {
+        actual = complex_add(actual, complex_multiply(
+            matrix[row + static_cast<size_t>(k) * nm],
+            vectors[k + static_cast<size_t>(col) * nm]));
+      }
+      const complex expected = {
+          values[col] * vectors[row + static_cast<size_t>(col) * nm].x,
+          values[col] * vectors[row + static_cast<size_t>(col) * nm].y};
+      actual.x -= expected.x;
+      actual.y -= expected.y;
+      maximum = std::max(maximum, complex_magnitude(actual));
+    }
+  }
+  return maximum;
+}
+
+static float complex_orthogonality(const std::vector<complex> &vectors,
+                                   int nm, int n)
+{
+  float maximum = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      complex value = {0.0f, 0.0f};
+      for (int k = 0; k < n; ++k) {
+        value = complex_add(value, complex_multiply(
+            complex_conjugate(vectors[k + static_cast<size_t>(i) * nm]),
+            vectors[k + static_cast<size_t>(j) * nm]));
+      }
+      value.x -= i == j ? 1.0f : 0.0f;
+      maximum = std::max(maximum, complex_magnitude(value));
+    }
+  }
+  return maximum;
+}
+
 static double metal_solve(int batch, int nm, int n,
                           const std::vector<float> &original)
 {
@@ -505,6 +571,84 @@ static int run_routing_test()
   return 0;
 }
 
+static int run_complex_test()
+{
+  constexpr int sizes[] = {1, 2, 3, 4, 8, 16, 32, 64, 128};
+  std::mt19937 generator(3141592);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  bool failed = false;
+
+  for (int n : sizes) {
+    const int batch = n <= 32 ? 16 : (n <= 64 ? 4 : 1);
+    const int nm = n + (n & 1) + 1;
+    std::vector<complex> input(
+        static_cast<size_t>(batch) * nm * n);
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          complex value = {distribution(generator),
+                           row == col ? 0.0f : distribution(generator)};
+          input[offset + row + static_cast<size_t>(col) * nm] = value;
+          input[offset + col + static_cast<size_t>(row) * nm] =
+              complex_conjugate(value);
+        }
+      }
+    }
+    std::vector<complex> original = input;
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        input[offset + col + static_cast<size_t>(col) * nm].y = 17.0f;
+        for (int row = col + 1; row < n; ++row) {
+          input[offset + row + static_cast<size_t>(col) * nm] =
+              {std::numeric_limits<float>::quiet_NaN(),
+               std::numeric_limits<float>::quiet_NaN()};
+        }
+      }
+    }
+    std::vector<float> values(static_cast<size_t>(batch) * n);
+    size_t workspace_size = 0;
+    eigen_GPU_batch_CP(batch, nm, n, n, input.data(),
+        reinterpret_cast<float *>(&workspace_size), nullptr, nullptr);
+    std::vector<complex> workspace(
+        workspace_size / sizeof(complex));
+    eigen_GPU_batch_CP(batch, nm, n, n, input.data(), values.data(),
+                       workspace.data(), nullptr);
+
+    float maximum_residual = 0.0f;
+    float maximum_orthogonality = 0.0f;
+    for (int id = 0; id < batch; ++id) {
+      const size_t matrix_offset =
+          static_cast<size_t>(id) * nm * n;
+      const std::vector<complex> matrix(
+          original.begin() + matrix_offset,
+          original.begin() + matrix_offset + nm * n);
+      const std::vector<complex> vectors(
+          input.begin() + matrix_offset,
+          input.begin() + matrix_offset + nm * n);
+      const std::vector<float> eigenvalues(
+          values.begin() + static_cast<size_t>(id) * n,
+          values.begin() + static_cast<size_t>(id + 1) * n);
+      maximum_residual = std::max(maximum_residual,
+          complex_residual(matrix, vectors, eigenvalues, nm, n));
+      maximum_orthogonality = std::max(maximum_orthogonality,
+          complex_orthogonality(vectors, nm, n));
+      if (!std::is_sorted(eigenvalues.begin(), eigenvalues.end()))
+        failed = true;
+    }
+    const float tolerance = 4.0e-3f * static_cast<float>(n);
+    std::printf("complex N=%3d L=%2d residual=%.3e orthogonality=%.3e\n",
+                n, batch, maximum_residual, maximum_orthogonality);
+    failed = failed || !std::isfinite(maximum_residual) ||
+        !std::isfinite(maximum_orthogonality) ||
+        maximum_residual > tolerance ||
+        maximum_orthogonality > tolerance;
+  }
+  return failed ? 1 : 0;
+}
+
+
 static int run_async_pool_test()
 {
   struct async_case {
@@ -587,6 +731,8 @@ int main(int argc, char **argv)
     return run_warmup_benchmark();
   if (argc == 2 && std::string(argv[1]) == "stress")
     return run_stress_test();
+  if (argc == 2 && std::string(argv[1]) == "complex")
+    return run_complex_test();
   const bool staged = argc == 2 && std::string(argv[1]) == "staged";
   const bool async = argc == 2 && std::string(argv[1]) == "async";
 

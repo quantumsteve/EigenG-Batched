@@ -27,6 +27,7 @@ struct eigen_params {
 static id<MTLDevice> device;
 static id<MTLCommandQueue> command_queue;
 static id<MTLComputePipelineState> pipeline;
+static id<MTLComputePipelineState> complex_pipeline;
 static id<MTLComputePipelineState> householder_probe_pipeline;
 static id<MTLComputePipelineState> householder_parallel_pipeline;
 static id<MTLComputePipelineState> ql_probe_pipeline;
@@ -156,6 +157,14 @@ void initialize_metal()
                                                     error:&error];
   metal_error = error;
   if (pipeline == nil) return;
+  id<MTLFunction> complex_function =
+      [library newFunctionWithName:@"eigen_GPU_batch_CP_metal"];
+  if (complex_function == nil) return;
+  error = nil;
+  complex_pipeline =
+      [device newComputePipelineStateWithFunction:complex_function error:&error];
+  metal_error = error;
+  if (complex_pipeline == nil) return;
   id<MTLFunction> probe_function =
       [library newFunctionWithName:@"eigen_householder_probe"];
   if (probe_function == nil) return;
@@ -219,7 +228,8 @@ void initialize_metal()
 
 bool report_metal_error()
 {
-  if (pipeline != nil && householder_probe_pipeline != nil &&
+  if (pipeline != nil && complex_pipeline != nil &&
+      householder_probe_pipeline != nil &&
       householder_parallel_pipeline != nil &&
       ql_probe_pipeline != nil && ql_parallel_pipeline != nil &&
       backtransform_probe_pipeline != nil &&
@@ -936,6 +946,93 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
             a);
   std::copy(static_cast<const float *>([eigenvalue_buffer contents]),
             static_cast<const float *>([eigenvalue_buffer contents]) +
+                eigenvalue_size / sizeof(float),
+            w);
+}
+
+extern "C" void
+eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
+                   gpuFloatComplex *a, float *w, gpuFloatComplex *wk,
+                   const gpuStream_t)
+{
+  if (wk == nullptr) {
+    if (w != nullptr) {
+      *reinterpret_cast<size_t *>(w) =
+          sizeof(gpuFloatComplex) * static_cast<size_t>(L) * n * n;
+    }
+    return;
+  }
+  if (L < 1 || nm < n || n < 1 || m < 1 || m > n ||
+      a == nullptr || w == nullptr || n > 512) {
+    std::fprintf(stderr, "EigenG Metal error: invalid complex batch\n");
+    return;
+  }
+  if (n == 1) {
+    for (int batch = 0; batch < L; ++batch) {
+      const size_t offset = static_cast<size_t>(batch) * nm;
+      w[static_cast<size_t>(batch) * m] = a[offset].x;
+      a[offset] = {1.0f, 0.0f};
+    }
+    return;
+  }
+
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return;
+  const size_t matrix_size =
+      sizeof(gpuFloatComplex) * static_cast<size_t>(L) * nm * n;
+  const size_t eigenvalue_size =
+      sizeof(float) * static_cast<size_t>(L) * m;
+  const size_t vector_size =
+      sizeof(gpuFloatComplex) * static_cast<size_t>(L) * n * n;
+  id<MTLBuffer> matrix = [device
+      newBufferWithBytes:a length:matrix_size
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> eigenvalues = [device
+      newBufferWithLength:eigenvalue_size
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> vectors = [device
+      newBufferWithLength:vector_size
+                  options:MTLResourceStorageModeShared];
+  struct {
+    uint32_t L;
+    uint32_t nm;
+    uint32_t n;
+    uint32_t m;
+    uint32_t max_sweeps;
+    float tolerance;
+  } params = {
+      static_cast<uint32_t>(L), static_cast<uint32_t>(nm),
+      static_cast<uint32_t>(n), static_cast<uint32_t>(m),
+      256, 16.0f * __FLT_EPSILON__};
+  id<MTLBuffer> parameters = [device
+      newBufferWithBytes:&params length:sizeof(params)
+                 options:MTLResourceStorageModeShared];
+  if (matrix == nil || eigenvalues == nil || vectors == nil ||
+      parameters == nil) return;
+
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:complex_pipeline];
+  [encoder setBuffer:matrix offset:0 atIndex:0];
+  [encoder setBuffer:eigenvalues offset:0 atIndex:1];
+  [encoder setBuffer:vectors offset:0 atIndex:2];
+  [encoder setBuffer:parameters offset:0 atIndex:3];
+  [encoder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) {
+    std::fprintf(stderr, "EigenG Metal complex error: %s\n",
+                 [[[command error] localizedDescription] UTF8String]);
+    return;
+  }
+  std::copy(static_cast<const gpuFloatComplex *>([matrix contents]),
+            static_cast<const gpuFloatComplex *>([matrix contents]) +
+                matrix_size / sizeof(gpuFloatComplex),
+            a);
+  std::copy(static_cast<const float *>([eigenvalues contents]),
+            static_cast<const float *>([eigenvalues contents]) +
                 eigenvalue_size / sizeof(float),
             w);
 }

@@ -285,10 +285,11 @@ Makefile:
   Ryzen APU GXX: gfx90c
 
 
-6. Experimental Metal backend (Apple silicon, real float only)
+6. Experimental Metal backend (Apple silicon, float and complex float)
 
-  The Metal backend is a separate, float-only implementation for macOS. It
-  does not provide CUDA/HIP double or complex routines. Input and output use
+  The Metal backend is a separate implementation for macOS supporting real
+  float and complex Hermitian float matrices. It does not provide double
+  precision. Input and output use
   host-visible buffers; each call transfers the batch to a Metal shared buffer
   and copies the eigenvectors and eigenvalues back after completion.
 
@@ -314,6 +315,13 @@ Makefile:
   Accelerate at N>=128. The implementation supports N <= 512 and computes all
   eigenvalues/eigenvectors in ascending eigenvalue order. The matrix must be
   symmetric. EIGENG_METAL_LIB selects a custom compiled metallib path.
+  Complex Hermitian matrices use the same column-major `nm` layout; only the
+  upper triangle is read, diagonal imaginary parts are ignored, and returned
+  eigenvalues are real float. The complex path currently uses cyclic Jacobi
+  rather than the staged real solver.
+  Run `make TARGET=METAL test-complex` to check complex Hermitian residuals,
+  unitary eigenvectors, sorting, padded leading dimensions, and that poisoned
+  lower triangles are not read.
 
   Compare the batched Metal call with Accelerate/LAPACK using:
 

@@ -24,6 +24,12 @@ typedef cuDoubleComplex gpuDoubleComplex;
 typedef hipFloatComplex  gpuFloatComplex;
 typedef hipDoubleComplex gpuDoubleComplex;
 #endif
+#if defined(__METAL__)
+typedef struct {
+  float x;
+  float y;
+} gpuFloatComplex;
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +50,9 @@ eigen_GPU_batch_DP(const int L, const int nm, const int n, const int m, double *
 
 void
 eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m, float * a, float * w, float *wk, const gpuStream_t stream);
+
+void
+eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m, gpuFloatComplex * a, float * w, gpuFloatComplex *wk, const gpuStream_t stream);
 
 #if defined(__METAL__)
 int
@@ -95,8 +104,6 @@ eigen_GPU_batch_backtransform_parallel_probe(const int nm, const int n,
 void
 eigen_GPU_batch_ZP(const int L, const int nm, const int n, const int m, gpuDoubleComplex * a, double * w, gpuDoubleComplex *wk, const gpuStream_t stream);
 
-void
-eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m, gpuFloatComplex * a, float * w, gpuFloatComplex *wk, const gpuStream_t stream);
 #endif
 
 #ifdef __cplusplus

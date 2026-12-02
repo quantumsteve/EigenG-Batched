@@ -23,6 +23,9 @@ eigen_GPU_batch_metal.air: eigen_GPU_batch_metal.metal
 eigen_GPU_batch_staged.air: eigen_GPU_batch_staged.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
+eigen_GPU_batch_complex.air: eigen_GPU_batch_complex.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
 eigen_GPU_batch_householder_probe.air: eigen_GPU_batch_householder_probe.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
@@ -32,9 +35,10 @@ eigen_GPU_batch_ql_probe.air: eigen_GPU_batch_ql_probe.metal
 eigen_GPU_batch_backtransform_probe.air: eigen_GPU_batch_backtransform_probe.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
-$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
+$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_complex.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
 	$(XCRUN) metallib eigen_GPU_batch_metal.air \
 		eigen_GPU_batch_staged.air \
+		eigen_GPU_batch_complex.air \
 		eigen_GPU_batch_householder_probe.air \
 		eigen_GPU_batch_ql_probe.air \
 		eigen_GPU_batch_backtransform_probe.air -o $@
@@ -84,15 +88,20 @@ bench-warm: a.out-metal
 stress: a.out-metal
 	./a.out-metal stress
 
-check: test test-staged test-async test-async-pool test-routing probe stress
+test-complex: a.out-metal
+	./a.out-metal complex
+
+check: test test-staged test-async test-async-pool test-routing probe stress \
+	test-complex
 
 clean:
 	rm -f a.out-metal main_metal.o eigen_GPU_batch_metal.o \
 		eigen_householder_probe eigen_householder_probe.o \
 		eigen_GPU_batch_metal.air eigen_GPU_batch_householder_probe.air \
 		eigen_GPU_batch_staged.air \
+		eigen_GPU_batch_complex.air \
 		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
 		$(METALLIB) $(LIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
-	bench-crossover bench-warm stress test-routing probe check clean
+	bench-crossover bench-warm stress test-complex test-routing probe check clean

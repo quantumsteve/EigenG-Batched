@@ -127,9 +127,15 @@ eigen_GPU_batch_BufferSize(const int L, const int nm, const int n, const int m, 
   *lwork = 0;
   if (L<1||nm<n||n<1||m<1||m>n) return gpuErrorInvalidValue;
 #if defined(__METAL__)
-  if (!std::is_same<TA,float>::value) return gpuErrorInvalidValue;
-  *lwork = sizeof(float)*static_cast<size_t>(L)*static_cast<size_t>(n)*
-           (static_cast<size_t>(n)+3);
+  if (!std::is_same<TA,float>::value &&
+      !std::is_same<TA,gpuFloatComplex>::value) return gpuErrorInvalidValue;
+  const size_t complex_elems =
+      static_cast<size_t>(n) * static_cast<size_t>(n);
+  const size_t real_elems =
+      static_cast<size_t>(n) * (static_cast<size_t>(n) + 3);
+  *lwork = sizeof(TA) * static_cast<size_t>(L) *
+      (std::is_same<TA,gpuFloatComplex>::value ?
+       complex_elems : real_elems);
   return gpuSuccess;
 #else
   int grpSZ=0, numTB=0, numGR=0, numTH=0, sizeSH=0, sizeL2=0;
@@ -181,9 +187,11 @@ eigen_GPU_batch(const int L, const int nm, const int n, const int m, TA * a, rea
   if (std::is_same<TA,double>::value) {
     eigen_GPU_batch_DP(L, nm, n, m, (double*)a, (double*)w, (double*)wk, stream);
   }
+#endif
   if (std::is_same<TA,gpuFloatComplex>::value) {
     eigen_GPU_batch_CP(L, nm, n, m, (gpuFloatComplex*)a, (float*)w, (gpuFloatComplex*)wk, stream);
   }
+#if !defined(__METAL__)
   if (std::is_same<TA,gpuDoubleComplex>::value) {
     eigen_GPU_batch_ZP(L, nm, n, m, (gpuDoubleComplex*)a, (double*)w, (gpuDoubleComplex*)wk, stream);
   }
