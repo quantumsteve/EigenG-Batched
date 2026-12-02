@@ -505,6 +505,73 @@ static int run_routing_test()
   return 0;
 }
 
+static int run_async_pool_test()
+{
+  struct async_case {
+    int n;
+    int batch;
+  };
+  constexpr async_case cases[] = {{64, 32}, {128, 8}, {64, 32}};
+  gpuJob_t jobs[3] = {};
+  std::vector<std::vector<float>> matrices(3);
+  std::vector<std::vector<float>> values(3);
+  std::vector<std::vector<float>> originals(3);
+  std::vector<int> leading_dimensions(3);
+  std::mt19937 generator(271828);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+
+  for (size_t index = 0; index < 3; ++index) {
+    const int n = cases[index].n;
+    const int batch = cases[index].batch;
+    const int nm = n + (n & 1) + 1;
+    leading_dimensions[index] = nm;
+    matrices[index].resize(static_cast<size_t>(batch) * nm * n);
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          const float value = distribution(generator);
+          matrices[index][offset + row +
+                          static_cast<size_t>(col) * nm] = value;
+          matrices[index][offset + col +
+                          static_cast<size_t>(row) * nm] = value;
+        }
+      }
+    }
+    originals[index] = matrices[index];
+    values[index].resize(static_cast<size_t>(batch) * n);
+    jobs[index] = eigen_GPU_batch_FP_staged_async(
+        batch, nm, n, n, matrices[index].data(), values[index].data());
+    if (jobs[index] == nullptr) return 1;
+  }
+
+  for (int index = 2; index >= 0; --index) {
+    if (eigen_GPU_batch_wait(jobs[index]) != 0) return 2;
+    const int n = cases[index].n;
+    const int batch = cases[index].batch;
+    const int nm = leading_dimensions[index];
+    for (int id = 0; id < batch; ++id) {
+      const size_t matrix_offset =
+          static_cast<size_t>(id) * nm * n;
+      const size_t value_offset = static_cast<size_t>(id) * n;
+      const std::vector<float> original(
+          originals[index].begin() + matrix_offset,
+          originals[index].begin() + matrix_offset + nm * n);
+      const std::vector<float> vectors(
+          matrices[index].begin() + matrix_offset,
+          matrices[index].begin() + matrix_offset + nm * n);
+      const std::vector<float> eigenvalues(
+          values[index].begin() + value_offset,
+          values[index].begin() + value_offset + n);
+      if (residual(original, vectors, eigenvalues, nm, n) >
+              2.0e-2f * static_cast<float>(n) ||
+          orthogonality(vectors, nm, n) > 2.0e-2f) return 3;
+    }
+    std::printf("concurrent staged job N=%3d L=%2d ok\n", n, batch);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 2 && std::string(argv[1]) == "bench") return run_benchmark();
@@ -514,6 +581,8 @@ int main(int argc, char **argv)
     return run_crossover_benchmark();
   if (argc == 2 && std::string(argv[1]) == "test-routing")
     return run_routing_test();
+  if (argc == 2 && std::string(argv[1]) == "test-async-pool")
+    return run_async_pool_test();
   if (argc == 2 && std::string(argv[1]) == "bench-warm")
     return run_warmup_benchmark();
   if (argc == 2 && std::string(argv[1]) == "stress")

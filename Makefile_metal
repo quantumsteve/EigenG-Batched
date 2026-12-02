@@ -63,6 +63,9 @@ test-staged: a.out-metal
 test-async: a.out-metal
 	./a.out-metal async
 
+test-async-pool: a.out-metal
+	./a.out-metal test-async-pool
+
 bench: a.out-metal
 	./a.out-metal bench
 
@@ -89,5 +92,5 @@ clean:
 		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
 		$(METALLIB) $(LIB)
 
-.PHONY: all test test-staged test-async bench bench-staged bench-crossover bench-warm stress \
+.PHONY: all test test-staged test-async test-async-pool bench bench-staged bench-crossover bench-warm stress \
 	test-routing probe clean

@@ -350,8 +350,10 @@ Makefile:
   ill-scaled, and padded-leading-dimension matrices through automatic routing.
   `eigen_GPU_batch_FP_staged_async` returns an opaque gpuJob_t for staged
   submissions; pass it to `eigen_GPU_batch_wait` before reading results. The
-  current cached-buffer implementation permits one outstanding staged job.
-  Validate overlap with `make TARGET=METAL test-async`.
+  The runtime maintains up to four reusable staged buffer bundles, allowing
+  concurrent same-shape or different-shape jobs. Validate overlap with
+  `make TARGET=METAL test-async` and concurrent pooling with
+  `make TARGET=METAL test-async-pool`.
   Without overrides, the backend now selects staged Metal automatically for
   N<=32/L>=64, N<=64/L>=32, and N<=128/L>=8. Explicit environment cutoff and
   minimum-batch settings replace that automatic policy.

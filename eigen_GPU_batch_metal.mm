@@ -40,6 +40,7 @@ struct staged_buffer_bundle {
   int L = 0;
   int nm = 0;
   int n = 0;
+  bool in_use = false;
   id<MTLBuffer> matrix;
   id<MTLBuffer> diagonal;
   id<MTLBuffer> off_diagonal;
@@ -50,12 +51,13 @@ struct staged_buffer_bundle {
   id<MTLBuffer> ql_parameters;
 };
 
-static staged_buffer_bundle staged_buffers;
+constexpr size_t STAGED_POOL_SIZE = 4;
+static std::vector<std::unique_ptr<staged_buffer_bundle>> staged_buffer_pool;
 static std::mutex staged_job_mutex;
-static bool staged_job_active = false;
 
 struct staged_job {
   id<MTLCommandBuffer> command;
+  staged_buffer_bundle *buffers;
   int L;
   int nm;
   int n;
@@ -63,6 +65,38 @@ struct staged_job {
   float *a;
   float *w;
 };
+
+staged_buffer_bundle *
+acquire_staged_buffers(const int L, const int nm, const int n)
+{
+  std::lock_guard<std::mutex> lock(staged_job_mutex);
+  for (const auto &bundle : staged_buffer_pool) {
+    if (!bundle->in_use && bundle->L == L && bundle->nm == nm &&
+        bundle->n == n) {
+      bundle->in_use = true;
+      return bundle.get();
+    }
+  }
+  if (staged_buffer_pool.size() < STAGED_POOL_SIZE) {
+    auto bundle = std::make_unique<staged_buffer_bundle>();
+    bundle->in_use = true;
+    staged_buffer_pool.push_back(std::move(bundle));
+    return staged_buffer_pool.back().get();
+  }
+  for (const auto &bundle : staged_buffer_pool) {
+    if (!bundle->in_use) {
+      bundle->in_use = true;
+      return bundle.get();
+    }
+  }
+  return nullptr;
+}
+
+void release_staged_buffers(staged_buffer_bundle *buffers)
+{
+  std::lock_guard<std::mutex> lock(staged_job_mutex);
+  buffers->in_use = false;
+}
 
 struct jacobi_buffer_bundle {
   int L = 0;
@@ -514,51 +548,56 @@ submit_staged_job(const int L, const int nm, const int n,
   const size_t matrix_count = static_cast<size_t>(L) * nm * n;
   const size_t vector_count = static_cast<size_t>(L) * n * n;
   const size_t diagonal_count = static_cast<size_t>(L) * n;
-  const bool reuse = staged_buffers.L == L && staged_buffers.nm == nm &&
-                     staged_buffers.n == n &&
-                     staged_buffers.matrix != nil;
+  staged_buffer_bundle *buffers = acquire_staged_buffers(L, nm, n);
+  if (buffers == nullptr) return nullptr;
+  const bool reuse = buffers->L == L && buffers->nm == nm &&
+                     buffers->n == n && buffers->matrix != nil;
   if (!reuse) {
-    staged_buffers = {};
-    staged_buffers.L = L;
-    staged_buffers.nm = nm;
-    staged_buffers.n = n;
-    staged_buffers.matrix = [device
+    *buffers = staged_buffer_bundle{};
+    buffers->in_use = true;
+    buffers->L = L;
+    buffers->nm = nm;
+    buffers->n = n;
+    buffers->matrix = [device
         newBufferWithLength:sizeof(float) * matrix_count
                    options:MTLResourceStorageModeShared];
-    staged_buffers.diagonal = [device
+    buffers->diagonal = [device
         newBufferWithLength:sizeof(float) * diagonal_count
                     options:MTLResourceStorageModeShared];
-    staged_buffers.off_diagonal = [device
+    buffers->off_diagonal = [device
         newBufferWithLength:sizeof(float) * diagonal_count
                     options:MTLResourceStorageModeShared];
-    staged_buffers.vectors = [device
+    buffers->vectors = [device
         newBufferWithLength:sizeof(float) * vector_count
                     options:MTLResourceStorageModeShared];
-    staged_buffers.ql_errors = [device
+    buffers->ql_errors = [device
         newBufferWithLength:sizeof(int) * L
                     options:MTLResourceStorageModeShared];
-    staged_buffers.ql_statistics = [device
+    buffers->ql_statistics = [device
         newBufferWithLength:sizeof(uint64_t) * static_cast<size_t>(L) * 2
                     options:MTLResourceStorageModeShared];
-    staged_buffers.matrix_parameters = [device
+    buffers->matrix_parameters = [device
         newBufferWithBytes:&matrix_params length:sizeof(matrix_params)
                    options:MTLResourceStorageModeShared];
-    staged_buffers.ql_parameters = [device
+    buffers->ql_parameters = [device
         newBufferWithBytes:&ql_params length:sizeof(ql_params)
                    options:MTLResourceStorageModeShared];
   }
-  id<MTLBuffer> matrix = staged_buffers.matrix;
-  id<MTLBuffer> diagonal = staged_buffers.diagonal;
-  id<MTLBuffer> off_diagonal = staged_buffers.off_diagonal;
-  id<MTLBuffer> vectors = staged_buffers.vectors;
-  id<MTLBuffer> ql_errors = staged_buffers.ql_errors;
-  id<MTLBuffer> ql_statistics = staged_buffers.ql_statistics;
-  id<MTLBuffer> matrix_parameters = staged_buffers.matrix_parameters;
-  id<MTLBuffer> ql_parameters = staged_buffers.ql_parameters;
+  id<MTLBuffer> matrix = buffers->matrix;
+  id<MTLBuffer> diagonal = buffers->diagonal;
+  id<MTLBuffer> off_diagonal = buffers->off_diagonal;
+  id<MTLBuffer> vectors = buffers->vectors;
+  id<MTLBuffer> ql_errors = buffers->ql_errors;
+  id<MTLBuffer> ql_statistics = buffers->ql_statistics;
+  id<MTLBuffer> matrix_parameters = buffers->matrix_parameters;
+  id<MTLBuffer> ql_parameters = buffers->ql_parameters;
   if (matrix == nil || diagonal == nil || off_diagonal == nil ||
       vectors == nil || ql_errors == nil || ql_statistics == nil ||
       matrix_parameters == nil ||
-      ql_parameters == nil) return nullptr;
+      ql_parameters == nil) {
+    release_staged_buffers(buffers);
+    return nullptr;
+  }
   std::copy(a, a + matrix_count,
             static_cast<float *>([matrix contents]));
 
@@ -605,7 +644,7 @@ submit_staged_job(const int L, const int nm, const int n,
 
   if (profile) {
     staged_job *profile_job = new staged_job{
-        nil, L, nm, n, m, a, w};
+        nil, buffers, L, nm, n, m, a, w};
     id<MTLCommandBuffer> householder_command = [command_queue commandBuffer];
     encode_householder(householder_command);
     const auto householder_start = std::chrono::steady_clock::now();
@@ -648,7 +687,7 @@ submit_staged_job(const int L, const int nm, const int n,
   encode_ql(command);
   encode_backtransform(command);
   [command commit];
-  return new staged_job{command, L, nm, n, m, a, w};
+  return new staged_job{command, buffers, L, nm, n, m, a, w};
 }
 
 extern "C" int
@@ -657,21 +696,23 @@ eigen_GPU_batch_wait(gpuJob_t opaque_job)
   if (opaque_job == nullptr) return 1;
   std::unique_ptr<staged_job> job(static_cast<staged_job *>(opaque_job));
   [job->command waitUntilCompleted];
-  {
-    std::lock_guard<std::mutex> lock(staged_job_mutex);
-    staged_job_active = false;
+  if ([job->command status] == MTLCommandBufferStatusError) {
+    release_staged_buffers(job->buffers);
+    return 4;
   }
-  if ([job->command status] == MTLCommandBufferStatusError) return 4;
 
   const int *errors = static_cast<const int *>(
-      [staged_buffers.ql_errors contents]);
+      [job->buffers->ql_errors contents]);
   for (int batch = 0; batch < job->L; ++batch) {
-    if (errors[batch] != 0) return errors[batch];
+    if (errors[batch] != 0) {
+      release_staged_buffers(job->buffers);
+      return errors[batch];
+    }
   }
   const float *d =
-      static_cast<const float *>([staged_buffers.diagonal contents]);
+      static_cast<const float *>([job->buffers->diagonal contents]);
   const float *z =
-      static_cast<const float *>([staged_buffers.vectors contents]);
+      static_cast<const float *>([job->buffers->vectors contents]);
   for (int batch = 0; batch < job->L; ++batch) {
     for (int col = 0; col < job->m; ++col) {
       job->w[static_cast<size_t>(batch) * job->m + col] =
@@ -684,6 +725,7 @@ eigen_GPU_batch_wait(gpuJob_t opaque_job)
       }
     }
   }
+  release_staged_buffers(job->buffers);
   return 0;
 }
 
@@ -691,18 +733,8 @@ extern "C" gpuJob_t
 eigen_GPU_batch_FP_staged_async(const int L, const int nm, const int n,
                                 const int m, float *a, float *w)
 {
-  {
-    std::lock_guard<std::mutex> lock(staged_job_mutex);
-    if (staged_job_active) return nullptr;
-    staged_job_active = true;
-  }
-  staged_job *job =
-      submit_staged_job(L, nm, n, m, a, w,
-                        std::getenv("EIGENG_METAL_PROFILE") != nullptr);
-  if (job != nullptr) return job;
-  std::lock_guard<std::mutex> lock(staged_job_mutex);
-  staged_job_active = false;
-  return nullptr;
+  return submit_staged_job(L, nm, n, m, a, w,
+                           std::getenv("EIGENG_METAL_PROFILE") != nullptr);
 }
 
 extern "C" int

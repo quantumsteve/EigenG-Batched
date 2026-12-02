@@ -33,6 +33,9 @@ test-staged:
 test-async:
 	make -f $(MAKEFILE) test-async
 
+test-async-pool:
+	make -f $(MAKEFILE) test-async-pool
+
 bench-staged:
 	make -f $(MAKEFILE) bench-staged
 
