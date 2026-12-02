@@ -21,6 +21,7 @@
 
 
 
+#if !defined(__METAL__)
 template <class TA>
 __host__ gpuError_t
 eigen_GPU_batch_get_Launch_params(const int L, const int n, int &grpSZ_, int &numTB_, int &numGR_, int &numTH_, int &sizeSH_, int &sizeL2_)
@@ -101,6 +102,7 @@ eigen_GPU_batch_get_Launch_params(const int L, const int n, int &grpSZ_, int &nu
 
   return gpuSuccess;
 }
+#endif
 
 //
 // Work elements (in units of TA) per matrix in the tiled kernel: the nm*n
@@ -124,6 +126,12 @@ eigen_GPU_batch_BufferSize(const int L, const int nm, const int n, const int m, 
 {
   *lwork = 0;
   if (L<1||nm<n||n<1||m<1||m>n) return gpuErrorInvalidValue;
+#if defined(__METAL__)
+  if (!std::is_same<TA,float>::value) return gpuErrorInvalidValue;
+  *lwork = sizeof(float)*static_cast<size_t>(L)*static_cast<size_t>(n)*
+           (static_cast<size_t>(n)+3);
+  return gpuSuccess;
+#else
   int grpSZ=0, numTB=0, numGR=0, numTH=0, sizeSH=0, sizeL2=0;
   gpuError_t err_code = eigen_GPU_batch_get_Launch_params<TA>(L, n, grpSZ, numTB, numGR, numTH, sizeSH, sizeL2);
   if ( err_code != gpuSuccess ) return err_code;
@@ -135,6 +143,7 @@ eigen_GPU_batch_BufferSize(const int L, const int nm, const int n, const int m, 
   if (scalar_traits<TA>::is_complex) len += sizeof(TA);
   *lwork = len;
   return gpuSuccess;
+#endif
 }
 
 template <class TA>
@@ -168,6 +177,7 @@ eigen_GPU_batch(const int L, const int nm, const int n, const int m, TA * a, rea
   if (std::is_same<TA,float>::value) {
     eigen_GPU_batch_FP(L, nm, n, m, (float*)a, (float*)w, (float*)wk, stream);
   }
+#if !defined(__METAL__)
   if (std::is_same<TA,double>::value) {
     eigen_GPU_batch_DP(L, nm, n, m, (double*)a, (double*)w, (double*)wk, stream);
   }
@@ -177,6 +187,7 @@ eigen_GPU_batch(const int L, const int nm, const int n, const int m, TA * a, rea
   if (std::is_same<TA,gpuDoubleComplex>::value) {
     eigen_GPU_batch_ZP(L, nm, n, m, (gpuDoubleComplex*)a, (double*)w, (gpuDoubleComplex*)wk, stream);
   }
+#endif
 #if 0
   gpuSetDevice( current_device );
 #endif

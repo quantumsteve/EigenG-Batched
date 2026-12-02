@@ -1,0 +1,910 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <Accelerate/Accelerate.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "eigen_GPU_batch.h"
+
+namespace {
+
+struct eigen_params {
+  uint32_t L;
+  uint32_t nm;
+  uint32_t n;
+  uint32_t m;
+  uint32_t max_sweeps;
+  float tolerance;
+};
+
+static id<MTLDevice> device;
+static id<MTLCommandQueue> command_queue;
+static id<MTLComputePipelineState> pipeline;
+static id<MTLComputePipelineState> householder_probe_pipeline;
+static id<MTLComputePipelineState> householder_parallel_pipeline;
+static id<MTLComputePipelineState> ql_probe_pipeline;
+static id<MTLComputePipelineState> ql_parallel_pipeline;
+static id<MTLComputePipelineState> backtransform_probe_pipeline;
+static id<MTLComputePipelineState> backtransform_parallel_pipeline;
+static std::once_flag metal_init_flag;
+static NSError *metal_error;
+
+struct staged_buffer_bundle {
+  int L = 0;
+  int nm = 0;
+  int n = 0;
+  id<MTLBuffer> matrix;
+  id<MTLBuffer> diagonal;
+  id<MTLBuffer> off_diagonal;
+  id<MTLBuffer> vectors;
+  id<MTLBuffer> ql_errors;
+  id<MTLBuffer> ql_statistics;
+  id<MTLBuffer> matrix_parameters;
+  id<MTLBuffer> ql_parameters;
+};
+
+static staged_buffer_bundle staged_buffers;
+static std::mutex staged_job_mutex;
+static bool staged_job_active = false;
+
+struct staged_job {
+  id<MTLCommandBuffer> command;
+  int L;
+  int nm;
+  int n;
+  int m;
+  float *a;
+  float *w;
+};
+
+struct jacobi_buffer_bundle {
+  int L = 0;
+  int nm = 0;
+  int n = 0;
+  int m = 0;
+  id<MTLBuffer> matrix;
+  id<MTLBuffer> eigenvalues;
+  id<MTLBuffer> workspace;
+  id<MTLBuffer> parameters;
+};
+
+static jacobi_buffer_bundle jacobi_buffers;
+
+void initialize_metal()
+{
+  device = MTLCreateSystemDefaultDevice();
+  if (device == nil) {
+    metal_error = [NSError errorWithDomain:@"EigenGMetal"
+                                       code:1
+                                   userInfo:@{NSLocalizedDescriptionKey:
+                                       @"No Metal device is available"}];
+    return;
+  }
+
+  NSString *library_path =
+      [[[NSProcessInfo processInfo] environment] objectForKey:@"EIGENG_METAL_LIB"];
+  if (library_path == nil) {
+    NSString *executable_directory =
+        [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+    library_path = [executable_directory
+        stringByAppendingPathComponent:@"eigen_GPU_batch_metal.metallib"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:library_path]) {
+      library_path = @"eigen_GPU_batch_metal.metallib";
+    }
+  }
+
+  NSURL *library_url = [NSURL fileURLWithPath:library_path];
+  NSError *error = nil;
+  id<MTLLibrary> library = [device newLibraryWithURL:library_url
+                                                error:&error];
+  metal_error = error;
+  if (library == nil) return;
+
+  id<MTLFunction> function =
+      [library newFunctionWithName:@"eigen_GPU_batch_FP_metal"];
+  if (function == nil) {
+    metal_error = [NSError errorWithDomain:@"EigenGMetal"
+                                       code:2
+                                   userInfo:@{NSLocalizedDescriptionKey:
+                                       @"Metal kernel was not found"}];
+    return;
+  }
+
+  error = nil;
+  pipeline = [device newComputePipelineStateWithFunction:function
+                                                    error:&error];
+  metal_error = error;
+  if (pipeline == nil) return;
+  id<MTLFunction> probe_function =
+      [library newFunctionWithName:@"eigen_householder_probe"];
+  if (probe_function == nil) return;
+  error = nil;
+  householder_probe_pipeline =
+      [device newComputePipelineStateWithFunction:probe_function error:&error];
+  metal_error = error;
+  if (householder_probe_pipeline == nil) return;
+  id<MTLFunction> householder_parallel_function =
+      [library newFunctionWithName:@"eigen_householder_staged"];
+  if (householder_parallel_function == nil) return;
+  error = nil;
+  householder_parallel_pipeline =
+      [device newComputePipelineStateWithFunction:householder_parallel_function
+                                              error:&error];
+  metal_error = error;
+  if (householder_parallel_pipeline == nil) return;
+  id<MTLFunction> ql_function =
+      [library newFunctionWithName:@"eigen_ql_probe"];
+  if (ql_function == nil) return;
+  error = nil;
+  ql_probe_pipeline =
+      [device newComputePipelineStateWithFunction:ql_function error:&error];
+  metal_error = error;
+  if (ql_probe_pipeline == nil) return;
+  id<MTLFunction> ql_parallel_function =
+      [library newFunctionWithName:@"eigen_ql_staged"];
+  if (ql_parallel_function == nil) return;
+  error = nil;
+  ql_parallel_pipeline =
+      [device newComputePipelineStateWithFunction:ql_parallel_function
+                                              error:&error];
+  metal_error = error;
+  if (ql_parallel_pipeline == nil) return;
+  id<MTLFunction> backtransform_function =
+      [library newFunctionWithName:@"eigen_backtransform_probe"];
+  if (backtransform_function == nil) return;
+  error = nil;
+  backtransform_probe_pipeline =
+      [device newComputePipelineStateWithFunction:backtransform_function
+                                              error:&error];
+  metal_error = error;
+  if (backtransform_probe_pipeline == nil) return;
+  id<MTLFunction> backtransform_parallel_function =
+      [library newFunctionWithName:@"eigen_backtransform_staged"];
+  if (backtransform_parallel_function == nil) return;
+  error = nil;
+  backtransform_parallel_pipeline =
+      [device newComputePipelineStateWithFunction:backtransform_parallel_function
+                                              error:&error];
+  metal_error = error;
+  if (backtransform_parallel_pipeline == nil) return;
+  command_queue = [device newCommandQueue];
+  if (command_queue == nil) {
+    metal_error = [NSError errorWithDomain:@"EigenGMetal"
+                                       code:3
+                                   userInfo:@{NSLocalizedDescriptionKey:
+                                       @"Could not create a Metal command queue"}];
+  }
+}
+
+bool report_metal_error()
+{
+  if (pipeline != nil && householder_probe_pipeline != nil &&
+      householder_parallel_pipeline != nil &&
+      ql_probe_pipeline != nil && ql_parallel_pipeline != nil &&
+      backtransform_probe_pipeline != nil &&
+      backtransform_parallel_pipeline != nil &&
+      command_queue != nil) return false;
+  const char *message = metal_error == nil
+      ? "Metal initialization failed"
+      : [[metal_error localizedDescription] UTF8String];
+  std::fprintf(stderr, "EigenG Metal error: %s\n", message);
+  return true;
+}
+
+extern "C" int
+eigen_GPU_batch_householder_probe(const int nm, const int n, float *a,
+                                  float *d, float *e)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return 1;
+  struct {
+    uint32_t nm;
+    uint32_t n;
+  } params = {static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
+
+  id<MTLBuffer> matrix = [device
+      newBufferWithBytes:a
+                  length:sizeof(float) * static_cast<size_t>(nm) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> diagonal = [device newBufferWithLength:sizeof(float) * n
+                                              options:MTLResourceStorageModeShared];
+  id<MTLBuffer> off_diagonal = [device
+      newBufferWithLength:sizeof(float) * n
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> temporary = [device newBufferWithLength:sizeof(float) * n
+                                               options:MTLResourceStorageModeShared];
+  id<MTLBuffer> parameters = [device newBufferWithBytes:&params
+                                                 length:sizeof(params)
+                                                options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:householder_probe_pipeline];
+  [encoder setBuffer:matrix offset:0 atIndex:0];
+  [encoder setBuffer:diagonal offset:0 atIndex:1];
+  [encoder setBuffer:off_diagonal offset:0 atIndex:2];
+  [encoder setBuffer:temporary offset:0 atIndex:3];
+  [encoder setBuffer:parameters offset:0 atIndex:4];
+  [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) return 2;
+  std::copy(static_cast<float *>([matrix contents]),
+            static_cast<float *>([matrix contents]) +
+                static_cast<size_t>(nm) * n, a);
+  std::copy(static_cast<float *>([diagonal contents]),
+            static_cast<float *>([diagonal contents]) + n, d);
+  std::copy(static_cast<float *>([off_diagonal contents]),
+            static_cast<float *>([off_diagonal contents]) + n, e);
+  return 0;
+}
+
+extern "C" int
+eigen_GPU_batch_householder_parallel_probe(const int nm, const int n,
+                                           float *a, float *d, float *e)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return 1;
+  struct {
+    uint32_t nm;
+    uint32_t n;
+  } params = {static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
+  id<MTLBuffer> matrix = [device
+      newBufferWithBytes:a
+                  length:sizeof(float) * static_cast<size_t>(nm) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> diagonal = [device newBufferWithLength:sizeof(float) * n
+                                              options:MTLResourceStorageModeShared];
+  id<MTLBuffer> off_diagonal = [device newBufferWithLength:sizeof(float) * n
+                                                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> parameters = [device newBufferWithBytes:&params
+                                                 length:sizeof(params)
+                                                options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:householder_parallel_pipeline];
+  [encoder setBuffer:matrix offset:0 atIndex:0];
+  [encoder setBuffer:diagonal offset:0 atIndex:1];
+  [encoder setBuffer:off_diagonal offset:0 atIndex:2];
+  [encoder setBuffer:parameters offset:0 atIndex:3];
+  [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) return 2;
+  std::copy(static_cast<float *>([matrix contents]),
+            static_cast<float *>([matrix contents]) +
+                static_cast<size_t>(nm) * n, a);
+  std::copy(static_cast<float *>([diagonal contents]),
+            static_cast<float *>([diagonal contents]) + n, d);
+  std::copy(static_cast<float *>([off_diagonal contents]),
+            static_cast<float *>([off_diagonal contents]) + n, e);
+  return 0;
+}
+
+extern "C" int
+eigen_GPU_batch_ql_probe(const int n, float *d, float *e, float *z)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return 1;
+  struct {
+    uint32_t n;
+    uint32_t max_iterations;
+  } params = {static_cast<uint32_t>(n), 256};
+
+  id<MTLBuffer> diagonal = [device
+      newBufferWithBytes:d length:sizeof(float) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> off_diagonal = [device
+      newBufferWithBytes:e length:sizeof(float) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> vectors = [device
+      newBufferWithLength:sizeof(float) * static_cast<size_t>(n) * n
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> error_buffer = [device
+      newBufferWithLength:sizeof(int)
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> statistics = [device
+      newBufferWithLength:sizeof(uint64_t) * 2
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> parameter_buffer = [device
+      newBufferWithBytes:&params length:sizeof(params)
+                 options:MTLResourceStorageModeShared];
+
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:ql_probe_pipeline];
+  [encoder setBuffer:diagonal offset:0 atIndex:0];
+  [encoder setBuffer:off_diagonal offset:0 atIndex:1];
+  [encoder setBuffer:vectors offset:0 atIndex:2];
+  [encoder setBuffer:error_buffer offset:0 atIndex:3];
+  [encoder setBuffer:statistics offset:0 atIndex:4];
+  [encoder setBuffer:parameter_buffer offset:0 atIndex:5];
+  [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) return 2;
+
+  std::copy(static_cast<float *>([diagonal contents]),
+            static_cast<float *>([diagonal contents]) + n, d);
+  std::copy(static_cast<float *>([off_diagonal contents]),
+            static_cast<float *>([off_diagonal contents]) + n, e);
+  std::copy(static_cast<float *>([vectors contents]),
+            static_cast<float *>([vectors contents]) +
+                static_cast<size_t>(n) * n, z);
+  return *static_cast<int *>([error_buffer contents]);
+}
+
+extern "C" int
+eigen_GPU_batch_ql_parallel_probe(const int n, float *d, float *e, float *z)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return 1;
+  struct {
+    uint32_t n;
+    uint32_t max_iterations;
+  } params = {static_cast<uint32_t>(n), 256};
+
+  id<MTLBuffer> diagonal = [device
+      newBufferWithBytes:d length:sizeof(float) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> off_diagonal = [device
+      newBufferWithBytes:e length:sizeof(float) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> vectors = [device
+      newBufferWithLength:sizeof(float) * static_cast<size_t>(n) * n
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> error_buffer = [device newBufferWithLength:sizeof(int)
+                                                   options:MTLResourceStorageModeShared];
+  id<MTLBuffer> statistics = [device
+      newBufferWithLength:sizeof(uint64_t) * 2
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> parameter_buffer = [device
+      newBufferWithBytes:&params length:sizeof(params)
+                 options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:ql_parallel_pipeline];
+  [encoder setBuffer:diagonal offset:0 atIndex:0];
+  [encoder setBuffer:off_diagonal offset:0 atIndex:1];
+  [encoder setBuffer:vectors offset:0 atIndex:2];
+  [encoder setBuffer:error_buffer offset:0 atIndex:3];
+  [encoder setBuffer:statistics offset:0 atIndex:4];
+  [encoder setBuffer:parameter_buffer offset:0 atIndex:5];
+  const NSUInteger ql_threads = n > 256 ? 512 : 256;
+  [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(ql_threads, 1, 1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) return 2;
+  if (std::getenv("EIGENG_METAL_PROFILE") != nullptr) {
+    const uint64_t *counts =
+        static_cast<const uint64_t *>([statistics contents]);
+    std::fprintf(stderr,
+                 "EIGENG_QL_STATS N=%d iterations=%llu rotations=%llu\n",
+                 n, static_cast<unsigned long long>(counts[0]),
+                 static_cast<unsigned long long>(counts[1]));
+  }
+  std::copy(static_cast<float *>([diagonal contents]),
+            static_cast<float *>([diagonal contents]) + n, d);
+  std::copy(static_cast<float *>([off_diagonal contents]),
+            static_cast<float *>([off_diagonal contents]) + n, e);
+  std::copy(static_cast<float *>([vectors contents]),
+            static_cast<float *>([vectors contents]) +
+                static_cast<size_t>(n) * n, z);
+  return *static_cast<int *>([error_buffer contents]);
+}
+
+extern "C" int
+eigen_GPU_batch_backtransform_probe(const int nm, const int n,
+                                    const float *reflectors, float *z)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return 1;
+  struct {
+    uint32_t nm;
+    uint32_t n;
+  } params = {static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
+
+  id<MTLBuffer> reflector_buffer = [device
+      newBufferWithBytes:reflectors
+                  length:sizeof(float) * static_cast<size_t>(nm) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> vector_buffer = [device
+      newBufferWithBytes:z
+                  length:sizeof(float) * static_cast<size_t>(n) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> parameter_buffer = [device
+      newBufferWithBytes:&params length:sizeof(params)
+                 options:MTLResourceStorageModeShared];
+
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:backtransform_probe_pipeline];
+  [encoder setBuffer:reflector_buffer offset:0 atIndex:0];
+  [encoder setBuffer:vector_buffer offset:0 atIndex:1];
+  [encoder setBuffer:parameter_buffer offset:0 atIndex:2];
+  [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) return 2;
+  std::copy(static_cast<float *>([vector_buffer contents]),
+            static_cast<float *>([vector_buffer contents]) +
+                static_cast<size_t>(n) * n, z);
+  return 0;
+}
+
+extern "C" int
+eigen_GPU_batch_backtransform_parallel_probe(const int nm, const int n,
+                                             const float *reflectors,
+                                             float *z)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return 1;
+  struct {
+    uint32_t nm;
+    uint32_t n;
+  } params = {static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
+
+  id<MTLBuffer> reflector_buffer = [device
+      newBufferWithBytes:reflectors
+                  length:sizeof(float) * static_cast<size_t>(nm) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> vector_buffer = [device
+      newBufferWithBytes:z
+                  length:sizeof(float) * static_cast<size_t>(n) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> parameter_buffer = [device
+      newBufferWithBytes:&params length:sizeof(params)
+                 options:MTLResourceStorageModeShared];
+
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:backtransform_parallel_pipeline];
+  [encoder setBuffer:reflector_buffer offset:0 atIndex:0];
+  [encoder setBuffer:vector_buffer offset:0 atIndex:1];
+  [encoder setBuffer:parameter_buffer offset:0 atIndex:2];
+  [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) return 2;
+  std::copy(static_cast<float *>([vector_buffer contents]),
+            static_cast<float *>([vector_buffer contents]) +
+                static_cast<size_t>(n) * n, z);
+  return 0;
+}
+
+} // namespace
+
+static staged_job *
+submit_staged_job(const int L, const int nm, const int n,
+                  const int m, float *a, float *w, const bool profile)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return nullptr;
+  if (L < 1 || nm < n || n < 3 || m < 1 || m > n || a == nullptr ||
+      w == nullptr || n > 512) return nullptr;
+
+  struct {
+    uint32_t nm;
+    uint32_t n;
+  } matrix_params = {
+      static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
+  struct {
+    uint32_t n;
+    uint32_t max_iterations;
+  } ql_params = {static_cast<uint32_t>(n), 256};
+
+  const size_t matrix_count = static_cast<size_t>(L) * nm * n;
+  const size_t vector_count = static_cast<size_t>(L) * n * n;
+  const size_t diagonal_count = static_cast<size_t>(L) * n;
+  const bool reuse = staged_buffers.L == L && staged_buffers.nm == nm &&
+                     staged_buffers.n == n &&
+                     staged_buffers.matrix != nil;
+  if (!reuse) {
+    staged_buffers = {};
+    staged_buffers.L = L;
+    staged_buffers.nm = nm;
+    staged_buffers.n = n;
+    staged_buffers.matrix = [device
+        newBufferWithLength:sizeof(float) * matrix_count
+                   options:MTLResourceStorageModeShared];
+    staged_buffers.diagonal = [device
+        newBufferWithLength:sizeof(float) * diagonal_count
+                    options:MTLResourceStorageModeShared];
+    staged_buffers.off_diagonal = [device
+        newBufferWithLength:sizeof(float) * diagonal_count
+                    options:MTLResourceStorageModeShared];
+    staged_buffers.vectors = [device
+        newBufferWithLength:sizeof(float) * vector_count
+                    options:MTLResourceStorageModeShared];
+    staged_buffers.ql_errors = [device
+        newBufferWithLength:sizeof(int) * L
+                    options:MTLResourceStorageModeShared];
+    staged_buffers.ql_statistics = [device
+        newBufferWithLength:sizeof(uint64_t) * static_cast<size_t>(L) * 2
+                    options:MTLResourceStorageModeShared];
+    staged_buffers.matrix_parameters = [device
+        newBufferWithBytes:&matrix_params length:sizeof(matrix_params)
+                   options:MTLResourceStorageModeShared];
+    staged_buffers.ql_parameters = [device
+        newBufferWithBytes:&ql_params length:sizeof(ql_params)
+                   options:MTLResourceStorageModeShared];
+  }
+  id<MTLBuffer> matrix = staged_buffers.matrix;
+  id<MTLBuffer> diagonal = staged_buffers.diagonal;
+  id<MTLBuffer> off_diagonal = staged_buffers.off_diagonal;
+  id<MTLBuffer> vectors = staged_buffers.vectors;
+  id<MTLBuffer> ql_errors = staged_buffers.ql_errors;
+  id<MTLBuffer> ql_statistics = staged_buffers.ql_statistics;
+  id<MTLBuffer> matrix_parameters = staged_buffers.matrix_parameters;
+  id<MTLBuffer> ql_parameters = staged_buffers.ql_parameters;
+  if (matrix == nil || diagonal == nil || off_diagonal == nil ||
+      vectors == nil || ql_errors == nil || ql_statistics == nil ||
+      matrix_parameters == nil ||
+      ql_parameters == nil) return nullptr;
+  std::copy(a, a + matrix_count,
+            static_cast<float *>([matrix contents]));
+
+  auto encode_householder = [&](id<MTLCommandBuffer> command) {
+    command.label = @"Householder";
+    id<MTLComputeCommandEncoder> householder =
+        [command computeCommandEncoder];
+    [householder setComputePipelineState:householder_parallel_pipeline];
+    [householder setBuffer:matrix offset:0 atIndex:0];
+    [householder setBuffer:diagonal offset:0 atIndex:1];
+    [householder setBuffer:off_diagonal offset:0 atIndex:2];
+    [householder setBuffer:matrix_parameters offset:0 atIndex:3];
+    [householder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [householder endEncoding];
+  };
+  auto encode_ql = [&](id<MTLCommandBuffer> command) {
+    command.label = @"QL";
+    id<MTLComputeCommandEncoder> ql = [command computeCommandEncoder];
+    [ql setComputePipelineState:ql_parallel_pipeline];
+    [ql setBuffer:diagonal offset:0 atIndex:0];
+    [ql setBuffer:off_diagonal offset:0 atIndex:1];
+    [ql setBuffer:vectors offset:0 atIndex:2];
+    [ql setBuffer:ql_errors offset:0 atIndex:3];
+    [ql setBuffer:ql_statistics offset:0 atIndex:4];
+    [ql setBuffer:ql_parameters offset:0 atIndex:5];
+    const NSUInteger ql_threads = n > 256 ? 512 : 256;
+    [ql dispatchThreadgroups:MTLSizeMake(L, 1, 1)
+       threadsPerThreadgroup:MTLSizeMake(ql_threads, 1, 1)];
+    [ql endEncoding];
+  };
+  auto encode_backtransform = [&](id<MTLCommandBuffer> command) {
+    command.label = @"Backtransform";
+    id<MTLComputeCommandEncoder> backtransform =
+        [command computeCommandEncoder];
+    [backtransform setComputePipelineState:backtransform_parallel_pipeline];
+    [backtransform setBuffer:matrix offset:0 atIndex:0];
+    [backtransform setBuffer:vectors offset:0 atIndex:1];
+    [backtransform setBuffer:matrix_parameters offset:0 atIndex:2];
+    [backtransform dispatchThreadgroups:MTLSizeMake(L, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [backtransform endEncoding];
+  };
+
+  if (profile) {
+    staged_job *profile_job = new staged_job{
+        nil, L, nm, n, m, a, w};
+    id<MTLCommandBuffer> householder_command = [command_queue commandBuffer];
+    encode_householder(householder_command);
+    const auto householder_start = std::chrono::steady_clock::now();
+    [householder_command commit];
+    [householder_command waitUntilCompleted];
+    std::fprintf(stderr,
+        "EIGENG_PROFILE N=%d L=%d stage=householder gpu=%.6fs wall=%.6fs\n",
+        n, L, householder_command.GPUEndTime -
+                 householder_command.GPUStartTime,
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - householder_start).count());
+    id<MTLCommandBuffer> ql_command = [command_queue commandBuffer];
+    encode_ql(ql_command);
+    const auto ql_start = std::chrono::steady_clock::now();
+    [ql_command commit];
+    [ql_command waitUntilCompleted];
+    std::fprintf(stderr,
+        "EIGENG_PROFILE N=%d L=%d stage=ql gpu=%.6fs wall=%.6fs\n",
+        n, L, ql_command.GPUEndTime - ql_command.GPUStartTime,
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - ql_start).count());
+    id<MTLCommandBuffer> backtransform_command = [command_queue commandBuffer];
+    encode_backtransform(backtransform_command);
+    const auto backtransform_start = std::chrono::steady_clock::now();
+    [backtransform_command commit];
+    [backtransform_command waitUntilCompleted];
+    std::fprintf(stderr,
+        "EIGENG_PROFILE N=%d L=%d stage=backtransform gpu=%.6fs wall=%.6fs\n",
+        n, L, backtransform_command.GPUEndTime -
+                 backtransform_command.GPUStartTime,
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() -
+            backtransform_start).count());
+    profile_job->command = backtransform_command;
+    return profile_job;
+  }
+
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  encode_householder(command);
+  encode_ql(command);
+  encode_backtransform(command);
+  [command commit];
+  return new staged_job{command, L, nm, n, m, a, w};
+}
+
+extern "C" int
+eigen_GPU_batch_wait(gpuJob_t opaque_job)
+{
+  if (opaque_job == nullptr) return 1;
+  std::unique_ptr<staged_job> job(static_cast<staged_job *>(opaque_job));
+  [job->command waitUntilCompleted];
+  {
+    std::lock_guard<std::mutex> lock(staged_job_mutex);
+    staged_job_active = false;
+  }
+  if ([job->command status] == MTLCommandBufferStatusError) return 4;
+
+  const int *errors = static_cast<const int *>(
+      [staged_buffers.ql_errors contents]);
+  for (int batch = 0; batch < job->L; ++batch) {
+    if (errors[batch] != 0) return errors[batch];
+  }
+  const float *d =
+      static_cast<const float *>([staged_buffers.diagonal contents]);
+  const float *z =
+      static_cast<const float *>([staged_buffers.vectors contents]);
+  for (int batch = 0; batch < job->L; ++batch) {
+    for (int col = 0; col < job->m; ++col) {
+      job->w[static_cast<size_t>(batch) * job->m + col] =
+          d[static_cast<size_t>(batch) * job->n + col];
+      for (int row = 0; row < job->n; ++row) {
+        job->a[static_cast<size_t>(batch) * job->nm * job->n + row +
+          static_cast<size_t>(col) * job->nm] =
+            z[static_cast<size_t>(batch) * job->n * job->n + row +
+              static_cast<size_t>(col) * job->n];
+      }
+    }
+  }
+  return 0;
+}
+
+extern "C" gpuJob_t
+eigen_GPU_batch_FP_staged_async(const int L, const int nm, const int n,
+                                const int m, float *a, float *w)
+{
+  {
+    std::lock_guard<std::mutex> lock(staged_job_mutex);
+    if (staged_job_active) return nullptr;
+    staged_job_active = true;
+  }
+  staged_job *job =
+      submit_staged_job(L, nm, n, m, a, w,
+                        std::getenv("EIGENG_METAL_PROFILE") != nullptr);
+  if (job != nullptr) return job;
+  std::lock_guard<std::mutex> lock(staged_job_mutex);
+  staged_job_active = false;
+  return nullptr;
+}
+
+extern "C" int
+eigen_GPU_batch_FP_staged(const int L, const int nm, const int n,
+                          const int m, float *a, float *w)
+{
+  return eigen_GPU_batch_wait(
+      eigen_GPU_batch_FP_staged_async(L, nm, n, m, a, w));
+}
+
+extern "C" void
+eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
+                   float *a, float *w, float *wk, const gpuStream_t)
+{
+  if (wk == nullptr) {
+    if (w != nullptr) {
+      *reinterpret_cast<size_t *>(w) =
+          sizeof(float) * static_cast<size_t>(L) *
+          static_cast<size_t>(n) * (static_cast<size_t>(n) + 3);
+    }
+    return;
+  }
+
+  if (L < 1 || nm < n || n < 1 || m < 1 || m > n || a == nullptr ||
+      w == nullptr || n > 512) {
+    std::fprintf(stderr, "EigenG Metal error: invalid float batch arguments\n");
+    return;
+  }
+
+  if (n == 1) {
+    for (int batch = 0; batch < L; ++batch) {
+      w[static_cast<size_t>(batch) * m] =
+          a[static_cast<size_t>(batch) * nm];
+      a[static_cast<size_t>(batch) * nm] = 1.0f;
+    }
+    return;
+  }
+
+  const char *cutoff_text =
+      std::getenv("EIGENG_METAL_CUTOFF");
+  const char *minimum_batch_text =
+      std::getenv("EIGENG_METAL_MIN_BATCH");
+  bool automatic_policy = true;
+  int staged_cutoff = 513;
+  int staged_minimum_batch = 1;
+  if (cutoff_text != nullptr) {
+    char *end = nullptr;
+    const long parsed = std::strtol(cutoff_text, &end, 10);
+    if (end != cutoff_text && *end == '\0' && parsed >= 1 &&
+        parsed <= 513) {
+      staged_cutoff = static_cast<int>(parsed);
+      automatic_policy = false;
+    } else {
+      std::fprintf(stderr,
+                   "EigenG Metal error: invalid EIGENG_METAL_CUTOFF '%s'\n",
+                   cutoff_text);
+      return;
+    }
+  }
+  if (minimum_batch_text != nullptr) {
+    char *end = nullptr;
+    const long parsed = std::strtol(minimum_batch_text, &end, 10);
+    if (end != minimum_batch_text && *end == '\0' && parsed >= 1) {
+      staged_minimum_batch = static_cast<int>(
+          std::min(parsed, static_cast<long>(INT32_MAX)));
+      automatic_policy = false;
+    } else {
+      std::fprintf(stderr,
+                   "EigenG Metal error: invalid EIGENG_METAL_MIN_BATCH '%s'\n",
+                   minimum_batch_text);
+      return;
+    }
+  }
+  const bool use_automatic_staged =
+      automatic_policy &&
+      ((n <= 32 && L >= 64) ||
+       (n > 32 && n <= 64 && L >= 32) ||
+       (n > 64 && n <= 128 && L >= 8));
+  const bool use_overridden_staged =
+      !automatic_policy &&
+      n >= staged_cutoff && L >= staged_minimum_batch;
+  if (use_automatic_staged || use_overridden_staged) {
+    const int status =
+        eigen_GPU_batch_FP_staged(L, nm, n, m, a, w);
+    if (status != 0) {
+      std::fprintf(stderr, "EigenG Metal staged solve error: %d\n", status);
+    }
+    return;
+  }
+
+  if (n >= 128) {
+    char jobz = 'V';
+    char uplo = 'U';
+    int order = n;
+    int leading_dimension = nm;
+    int info = 0;
+    int workspace_query = -1;
+    float workspace_size = 0.0f;
+    float *scratch = &workspace_size;
+    ssyev_(&jobz, &uplo, &order, a, &leading_dimension, w, scratch,
+           &workspace_query, &info);
+    if (info != 0) {
+      std::fprintf(stderr, "EigenG Accelerate error: workspace query %d\n",
+                   info);
+      return;
+    }
+
+    std::vector<float> lapack_workspace(
+        static_cast<size_t>(std::max(1, static_cast<int>(workspace_size))));
+    for (int batch = 0; batch < L; ++batch) {
+      int lapack_workspace_size =
+          static_cast<int>(lapack_workspace.size());
+      info = 0;
+      ssyev_(&jobz, &uplo, &order,
+             a + static_cast<size_t>(batch) * nm * n, &leading_dimension,
+             w + static_cast<size_t>(batch) * m, lapack_workspace.data(),
+             &lapack_workspace_size, &info);
+      if (info != 0) {
+        std::fprintf(stderr, "EigenG Accelerate error: solve %d\n", info);
+        return;
+      }
+    }
+    return;
+  }
+
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return;
+
+  const size_t matrix_size = sizeof(float) * static_cast<size_t>(L) * nm * n;
+  const size_t eigenvalue_size =
+      sizeof(float) * static_cast<size_t>(L) * m;
+  const size_t vector_size =
+      sizeof(float) * static_cast<size_t>(L) *
+      static_cast<size_t>(n) * (static_cast<size_t>(n) + 3);
+  eigen_params params = {
+      static_cast<uint32_t>(L),
+      static_cast<uint32_t>(nm),
+      static_cast<uint32_t>(n),
+      static_cast<uint32_t>(m),
+      256,
+      16.0f * __FLT_EPSILON__
+  };
+  const bool reuse = jacobi_buffers.L == L && jacobi_buffers.nm == nm &&
+                     jacobi_buffers.n == n && jacobi_buffers.m == m &&
+                     jacobi_buffers.matrix != nil;
+  if (!reuse) {
+    jacobi_buffers = {};
+    jacobi_buffers.L = L;
+    jacobi_buffers.nm = nm;
+    jacobi_buffers.n = n;
+    jacobi_buffers.m = m;
+    jacobi_buffers.matrix =
+        [device newBufferWithLength:matrix_size
+                            options:MTLResourceStorageModeShared];
+    jacobi_buffers.eigenvalues =
+        [device newBufferWithLength:eigenvalue_size
+                            options:MTLResourceStorageModeShared];
+    jacobi_buffers.workspace =
+        [device newBufferWithLength:vector_size
+                            options:MTLResourceStorageModeShared];
+    jacobi_buffers.parameters =
+        [device newBufferWithBytes:&params length:sizeof(params)
+                            options:MTLResourceStorageModeShared];
+  }
+  id<MTLBuffer> matrix_buffer = jacobi_buffers.matrix;
+  id<MTLBuffer> eigenvalue_buffer = jacobi_buffers.eigenvalues;
+  id<MTLBuffer> vector_buffer = jacobi_buffers.workspace;
+  id<MTLBuffer> parameter_buffer = jacobi_buffers.parameters;
+  if (matrix_buffer == nil || eigenvalue_buffer == nil || vector_buffer == nil) {
+    std::fprintf(stderr, "EigenG Metal error: could not allocate GPU buffers\n");
+    return;
+  }
+
+  std::copy(a, a + matrix_size / sizeof(float),
+            static_cast<float *>([matrix_buffer contents]));
+
+  id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+  [encoder setComputePipelineState:pipeline];
+  [encoder setBuffer:matrix_buffer offset:0 atIndex:0];
+  [encoder setBuffer:eigenvalue_buffer offset:0 atIndex:1];
+  [encoder setBuffer:vector_buffer offset:0 atIndex:2];
+  [encoder setBuffer:parameter_buffer offset:0 atIndex:3];
+  [encoder dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(L), 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [encoder endEncoding];
+  [command_buffer commit];
+  [command_buffer waitUntilCompleted];
+
+  if ([command_buffer status] == MTLCommandBufferStatusError) {
+    std::fprintf(stderr, "EigenG Metal error: %s\n",
+                 [[[command_buffer error] localizedDescription] UTF8String]);
+    return;
+  }
+
+  std::copy(static_cast<const float *>([matrix_buffer contents]),
+            static_cast<const float *>([matrix_buffer contents]) +
+                matrix_size / sizeof(float),
+            a);
+  std::copy(static_cast<const float *>([eigenvalue_buffer contents]),
+            static_cast<const float *>([eigenvalue_buffer contents]) +
+                eigenvalue_size / sizeof(float),
+            w);
+}
+

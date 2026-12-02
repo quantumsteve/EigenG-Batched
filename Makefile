@@ -5,6 +5,9 @@ endif
 ifeq (x$(TARGET),xHIP)
 	MAKEFILE = Makefile_hip
 endif
+ifeq (x$(TARGET),xMETAL)
+	MAKEFILE = Makefile_metal
+endif
 ifeq (x$(MAKEFILE),x)
 	MAKEFILE = Makefile_cuda
 endif
@@ -14,4 +17,34 @@ all:
 
 clean:
 	make -f $(MAKEFILE) clean
+
+test:
+	make -f $(MAKEFILE) test
+
+bench:
+	make -f $(MAKEFILE) bench
+
+probe:
+	make -f $(MAKEFILE) probe
+
+test-staged:
+	make -f $(MAKEFILE) test-staged
+
+test-async:
+	make -f $(MAKEFILE) test-async
+
+bench-staged:
+	make -f $(MAKEFILE) bench-staged
+
+bench-crossover:
+	make -f $(MAKEFILE) bench-crossover
+
+test-routing:
+	make -f $(MAKEFILE) test-routing
+
+bench-warm:
+	make -f $(MAKEFILE) bench-warm
+
+stress:
+	make -f $(MAKEFILE) stress
 

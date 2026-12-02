@@ -80,5 +80,17 @@ typedef	hipError_t		gpuError_t;
 #define	gpuDeviceSynchronize	hipDeviceSynchronize
 #endif
 
+#if defined(__METAL__)
+#ifndef __host__
+#define __host__
+#define __device__
+#define __forceinline__ inline
+#endif
+typedef void * gpuStream_t;
+#define gpuSuccess 0
+#define gpuErrorInvalidValue 1
+typedef int gpuError_t;
+#endif
+
 #endif
 

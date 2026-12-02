@@ -1,0 +1,617 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <Accelerate/Accelerate.h>
+
+#include "eigen_GPU_batch.h"
+
+static float residual(const std::vector<float> &matrix,
+                      const std::vector<float> &eigenvectors,
+                      const std::vector<float> &eigenvalues,
+                      int nm, int n)
+{
+  float maximum = 0.0f;
+  for (int col = 0; col < n; ++col) {
+    for (int row = 0; row < n; ++row) {
+      float actual = 0.0f;
+      for (int k = 0; k < n; ++k) {
+        actual += matrix[row + static_cast<size_t>(k) * nm] *
+                  eigenvectors[k + static_cast<size_t>(col) * nm];
+      }
+      const float expected =
+          eigenvalues[col] * eigenvectors[row + static_cast<size_t>(col) * nm];
+      maximum = std::max(maximum, std::abs(actual - expected));
+    }
+  }
+  return maximum;
+}
+
+static float orthogonality(const std::vector<float> &vectors, int nm, int n)
+{
+  float maximum = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      float value = 0.0f;
+      for (int k = 0; k < n; ++k) {
+        value += vectors[k + static_cast<size_t>(i) * nm] *
+                 vectors[k + static_cast<size_t>(j) * nm];
+      }
+      maximum = std::max(maximum, std::abs(value - (i == j ? 1.0f : 0.0f)));
+    }
+  }
+  return maximum;
+}
+
+static double metal_solve(int batch, int nm, int n,
+                          const std::vector<float> &original)
+{
+  std::vector<float> matrix = original;
+  std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
+  size_t workspace_size = 0;
+  eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(),
+                     reinterpret_cast<float *>(&workspace_size), nullptr, nullptr);
+  std::vector<float> workspace(workspace_size / sizeof(float));
+
+  const auto start = std::chrono::steady_clock::now();
+  eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(), eigenvalues.data(),
+                     workspace.data(), nullptr);
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                       start).count();
+}
+
+static double staged_solve(int batch, int nm, int n,
+                           const std::vector<float> &original)
+{
+  std::vector<float> matrix = original;
+  std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
+  const auto start = std::chrono::steady_clock::now();
+  const int status =
+      eigen_GPU_batch_FP_staged(batch, nm, n, n, matrix.data(),
+                                eigenvalues.data());
+  if (status != 0) return -1.0;
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                       start).count();
+}
+
+static double jacobi_solve(int batch, int nm, int n,
+                           const std::vector<float> &original)
+{
+  std::vector<float> matrix = original;
+  std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
+  size_t workspace_size = 0;
+  eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(),
+                     reinterpret_cast<float *>(&workspace_size), nullptr, nullptr);
+  std::vector<float> workspace(workspace_size / sizeof(float));
+  const auto start = std::chrono::steady_clock::now();
+  setenv("EIGENG_METAL_CUTOFF", "513", 1);
+  eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(), eigenvalues.data(),
+                     workspace.data(), nullptr);
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                       start).count();
+}
+
+static std::vector<float> make_stress_matrix(int n, int nm,
+                                             const std::string &kind,
+                                             float scale)
+{
+  std::vector<float> matrix(static_cast<size_t>(nm) * n, 0.0f);
+  std::vector<float> q(static_cast<size_t>(n) * n, 0.0f);
+  std::mt19937 generator(7001);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+
+  if (kind == "diagonal") {
+    for (int i = 0; i < n; ++i) {
+      matrix[i + static_cast<size_t>(i) * nm] =
+          scale * static_cast<float>(i - n / 2);
+    }
+    return matrix;
+  }
+
+  for (int col = 0; col < n; ++col) {
+    for (int row = 0; row < n; ++row) {
+      q[row + static_cast<size_t>(col) * n] = distribution(generator);
+    }
+    for (int previous = 0; previous < col; ++previous) {
+      float projection = 0.0f;
+      for (int row = 0; row < n; ++row) {
+        projection += q[row + static_cast<size_t>(col) * n] *
+                      q[row + static_cast<size_t>(previous) * n];
+      }
+      for (int row = 0; row < n; ++row) {
+        q[row + static_cast<size_t>(col) * n] -= projection *
+            q[row + static_cast<size_t>(previous) * n];
+      }
+    }
+    float norm = 0.0f;
+    for (int row = 0; row < n; ++row) {
+      const float value = q[row + static_cast<size_t>(col) * n];
+      norm += value * value;
+    }
+    norm = std::sqrt(norm);
+    for (int row = 0; row < n; ++row) {
+      q[row + static_cast<size_t>(col) * n] /= norm;
+    }
+  }
+
+  std::vector<float> eigenvalues(n);
+  for (int i = 0; i < n; ++i) {
+    if (kind == "repeated") {
+      eigenvalues[i] = scale * static_cast<float>(i / 4);
+    } else if (kind == "clustered") {
+      eigenvalues[i] = scale *
+          (1.0f + static_cast<float>(i) * 8.0f *
+           std::numeric_limits<float>::epsilon());
+    } else {
+      eigenvalues[i] = scale * std::pow(10.0f,
+          -6.0f * static_cast<float>(i) / std::max(1, n - 1));
+    }
+  }
+
+  for (int col = 0; col < n; ++col) {
+    for (int row = 0; row <= col; ++row) {
+      float value = 0.0f;
+      for (int k = 0; k < n; ++k) {
+        value += q[row + static_cast<size_t>(k) * n] *
+                 eigenvalues[k] *
+                 q[col + static_cast<size_t>(k) * n];
+      }
+      matrix[row + static_cast<size_t>(col) * nm] = value;
+      matrix[col + static_cast<size_t>(row) * nm] = value;
+    }
+  }
+  return matrix;
+}
+
+static double accelerate_solve(int batch, int nm, int n,
+                               const std::vector<float> &original)
+{
+  std::vector<float> matrix = original;
+  std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
+  char jobz = 'V';
+  char uplo = 'U';
+  int order = n;
+  int leading_dimension = nm;
+  int info = 0;
+  int lwork_query = -1;
+  float workspace_query = 0.0f;
+  ssyev_(&jobz, &uplo, &order, matrix.data(), &leading_dimension,
+         eigenvalues.data(), &workspace_query, &lwork_query, &info);
+  if (info != 0) return -1.0;
+  std::vector<float> workspace(
+      static_cast<size_t>(std::max(1, static_cast<int>(workspace_query))));
+
+  const auto start = std::chrono::steady_clock::now();
+  for (int id = 0; id < batch; ++id) {
+    const size_t offset = static_cast<size_t>(id) * nm * n;
+    int workspace_size = static_cast<int>(workspace.size());
+    int solve_info = 0;
+    ssyev_(&jobz, &uplo, &order, matrix.data() + offset, &leading_dimension,
+           eigenvalues.data() + static_cast<size_t>(id) * n,
+           workspace.data(), &workspace_size, &solve_info);
+    if (solve_info != 0) return -1.0;
+  }
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                       start).count();
+}
+
+static int run_benchmark()
+{
+  struct benchmark_case {
+    int n;
+    int batch;
+  };
+  constexpr benchmark_case cases[] = {
+      {4, 16384}, {8, 4096}, {16, 1024}, {32, 256},
+      {64, 64},   {128, 16}, {256, 4},   {512, 1}};
+  std::mt19937 generator(246813579);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+
+  std::puts("float symmetric eigensolver benchmark (3 samples, best time)");
+  for (const benchmark_case &test : cases) {
+    const int nm = test.n + (test.n & 1);
+    std::vector<float> original(
+        static_cast<size_t>(test.batch) * nm * test.n);
+    for (int id = 0; id < test.batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * test.n;
+      for (int col = 0; col < test.n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          const float value = distribution(generator);
+          original[offset + row + static_cast<size_t>(col) * nm] = value;
+          original[offset + col + static_cast<size_t>(row) * nm] = value;
+        }
+      }
+    }
+
+    metal_solve(test.batch, nm, test.n, original);
+    accelerate_solve(test.batch, nm, test.n, original);
+
+    double metal_best = 1.0e100;
+    double accelerate_best = 1.0e100;
+    for (int sample = 0; sample < 3; ++sample) {
+      metal_best = std::min(metal_best,
+          metal_solve(test.batch, nm, test.n, original));
+      accelerate_best = std::min(accelerate_best,
+          accelerate_solve(test.batch, nm, test.n, original));
+    }
+    std::printf("N=%3d batch=%5d Metal=%.4fs Accelerate=%.4fs speedup=%.2fx\n",
+                test.n, test.batch, metal_best, accelerate_best,
+                accelerate_best / metal_best);
+  }
+  return 0;
+}
+
+static int run_staged_benchmark()
+{
+  struct benchmark_case {
+    int n;
+    int batch;
+  };
+  constexpr benchmark_case cases[] = {
+      {32, 16}, {32, 64}, {64, 8}, {64, 32},
+      {128, 2}, {128, 8}, {256, 2}, {512, 1}};
+  std::mt19937 generator(975318642);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+
+  std::puts("staged Metal versus Accelerate (3 samples, best time)");
+  for (const benchmark_case &test : cases) {
+    const int nm = test.n + (test.n & 1);
+    std::vector<float> input(
+        static_cast<size_t>(test.batch) * nm * test.n);
+    for (int id = 0; id < test.batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * test.n;
+      for (int col = 0; col < test.n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          const float value = distribution(generator);
+          input[offset + row + static_cast<size_t>(col) * nm] = value;
+          input[offset + col + static_cast<size_t>(row) * nm] = value;
+        }
+
+      }
+    }
+    staged_solve(test.batch, nm, test.n, input);
+    accelerate_solve(test.batch, nm, test.n, input);
+
+    double staged_best = 1.0e100;
+    double accelerate_best = 1.0e100;
+    for (int sample = 0; sample < 3; ++sample) {
+      staged_best = std::min(staged_best,
+          staged_solve(test.batch, nm, test.n, input));
+      accelerate_best = std::min(accelerate_best,
+          accelerate_solve(test.batch, nm, test.n, input));
+    }
+    std::printf("N=%3d batch=%2d Metal-staged=%.4fs Accelerate=%.4fs "
+                "speedup=%.2fx\n",
+                test.n, test.batch, staged_best, accelerate_best,
+                accelerate_best / staged_best);
+  }
+  return 0;
+}
+
+static int run_crossover_benchmark()
+{
+  struct benchmark_case {
+    int n;
+    int batch;
+  };
+  constexpr benchmark_case cases[] = {
+      {32, 4},  {32, 16}, {32, 64}, {64, 2}, {64, 8},
+      {64, 32}, {128, 1}, {128, 4}, {128, 8}};
+  std::mt19937 generator(11235813);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+
+  std::puts("Metal Jacobi / staged versus Accelerate");
+  for (const benchmark_case &test : cases) {
+    const int nm = test.n + (test.n & 1);
+    std::vector<float> input(
+        static_cast<size_t>(test.batch) * nm * test.n);
+    for (int id = 0; id < test.batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * test.n;
+      for (int col = 0; col < test.n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          const float value = distribution(generator);
+          input[offset + row + static_cast<size_t>(col) * nm] = value;
+          input[offset + col + static_cast<size_t>(row) * nm] = value;
+        }
+
+      }
+    }
+
+    staged_solve(test.batch, nm, test.n, input);
+    if (test.n < 128) jacobi_solve(test.batch, nm, test.n, input);
+    accelerate_solve(test.batch, nm, test.n, input);
+
+    double staged_best = 1.0e100;
+    double jacobi_best = 1.0e100;
+    double accelerate_best = 1.0e100;
+    for (int sample = 0; sample < 5; ++sample) {
+      staged_best = std::min(staged_best,
+          staged_solve(test.batch, nm, test.n, input));
+      if (test.n < 128) {
+        jacobi_best = std::min(jacobi_best,
+            jacobi_solve(test.batch, nm, test.n, input));
+      }
+      accelerate_best = std::min(accelerate_best,
+          accelerate_solve(test.batch, nm, test.n, input));
+    }
+    const double best_gpu = std::min(staged_best, jacobi_best);
+    const std::string jacobi_text =
+        test.n < 128 ? std::to_string(jacobi_best) + "s" : "n/a";
+    std::printf("N=%3d L=%2d jacobi=%s staged=%.4fs Accelerate=%.4fs "
+                "gpu/CPU=%.2fx\n",
+                test.n, test.batch,
+                jacobi_text.c_str(),
+                staged_best, accelerate_best,
+                accelerate_best / best_gpu);
+  }
+  return 0;
+}
+
+static int run_warmup_benchmark()
+{
+  struct benchmark_case {
+    int n;
+    int batch;
+  };
+  constexpr benchmark_case cases[] = {
+      {8, 256}, {16, 128}, {32, 64}, {64, 32}};
+  std::mt19937 generator(161803);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  std::puts("Jacobi cold first call versus warm repeated calls");
+  for (const benchmark_case &test : cases) {
+    const int nm = test.n + (test.n & 1);
+    std::vector<float> input(
+        static_cast<size_t>(test.batch) * nm * test.n);
+    for (int id = 0; id < test.batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * test.n;
+      for (int col = 0; col < test.n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          const float value = distribution(generator);
+          input[offset + row + static_cast<size_t>(col) * nm] = value;
+          input[offset + col + static_cast<size_t>(row) * nm] = value;
+        }
+      }
+    }
+    double cold = jacobi_solve(test.batch, nm, test.n, input);
+    double warm = 1.0e100;
+    for (int sample = 0; sample < 20; ++sample) {
+      warm = std::min(warm, jacobi_solve(test.batch, nm, test.n, input));
+    }
+    std::printf("N=%3d L=%3d cold=%.6fs warm=%.6fs ratio=%.2fx\n",
+                test.n, test.batch, cold, warm, cold / warm);
+  }
+  return 0;
+}
+
+static int run_stress_test()
+{
+  struct stress_case {
+    const char *name;
+    int n;
+    int batch;
+    int padding;
+    float scale;
+  };
+  constexpr stress_case cases[] = {
+      {"diagonal", 32, 64, 7, 1.0e-3f},
+      {"repeated", 64, 32, 3, 1.0f},
+      {"clustered", 64, 32, 5, 1.0f},
+      {"ill-scaled", 128, 8, 1, 1.0e3f},
+      {"repeated", 256, 4, 3, 1.0e-2f},
+      {"clustered", 128, 8, 0, 1.0e-3f}};
+  unsetenv("EIGENG_METAL_CUTOFF");
+  unsetenv("EIGENG_METAL_MIN_BATCH");
+
+  bool failed = false;
+  for (const stress_case &test : cases) {
+    const int nm = test.n + test.padding;
+    std::vector<float> original =
+        make_stress_matrix(test.n, nm, test.name, test.scale);
+    std::vector<float> batch_input(
+        static_cast<size_t>(test.batch) * nm * test.n);
+    for (int id = 0; id < test.batch; ++id) {
+      std::copy(original.begin(), original.end(),
+                batch_input.begin() +
+                static_cast<size_t>(id) * nm * test.n);
+    }
+
+    std::vector<float> matrix = batch_input;
+    std::vector<float> values(
+        static_cast<size_t>(test.batch) * test.n);
+    size_t workspace_size = 0;
+    eigen_GPU_batch_FP(test.batch, nm, test.n, test.n, matrix.data(),
+        reinterpret_cast<float *>(&workspace_size), nullptr, nullptr);
+    std::vector<float> workspace(workspace_size / sizeof(float));
+    eigen_GPU_batch_FP(test.batch, nm, test.n, test.n, matrix.data(),
+                       values.data(), workspace.data(), nullptr);
+
+    float maximum_residual = 0.0f;
+    float maximum_orthogonality = 0.0f;
+    for (int id = 0; id < test.batch; ++id) {
+      const size_t offset =
+          static_cast<size_t>(id) * nm * test.n;
+      const std::vector<float> input(
+          batch_input.begin() + offset,
+          batch_input.begin() + offset + nm * test.n);
+      const std::vector<float> vectors(
+          matrix.begin() + offset,
+          matrix.begin() + offset + nm * test.n);
+      const std::vector<float> eigenvalues(
+          values.begin() + static_cast<size_t>(id) * test.n,
+          values.begin() + static_cast<size_t>(id + 1) * test.n);
+      maximum_residual = std::max(maximum_residual,
+          residual(input, vectors, eigenvalues, nm, test.n));
+      maximum_orthogonality = std::max(maximum_orthogonality,
+          orthogonality(vectors, nm, test.n));
+    }
+    const float residual_tolerance =
+        2.0e-2f * std::max(1.0f, test.scale) * test.n;
+    const float orthogonality_tolerance = 2.0e-2f;
+    const bool ok = std::isfinite(maximum_residual) &&
+        std::isfinite(maximum_orthogonality) &&
+        maximum_residual <= residual_tolerance &&
+        maximum_orthogonality <= orthogonality_tolerance;
+    std::printf("%-10s N=%3d L=%2d nm=%3d residual=%.3e "
+                "orthogonality=%.3e %s\n",
+                test.name, test.n, test.batch, nm,
+                maximum_residual, maximum_orthogonality,
+                ok ? "ok" : "FAIL");
+    failed = failed || !ok;
+  }
+  return failed ? 1 : 0;
+}
+
+static int run_routing_test()
+{
+  constexpr int sizes[] = {32, 64, 128, 256};
+  std::mt19937 generator(314159);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  for (int n : sizes) {
+    const int batch =
+        n <= 32 ? 64 : (n <= 64 ? 32 : (n == 128 ? 8 : 4));
+    const int nm = n + (n & 1);
+    std::vector<float> matrix(
+        static_cast<size_t>(batch) * nm * n);
+    for (int col = 0; col < n; ++col) {
+      for (int row = 0; row <= col; ++row) {
+        const float value = distribution(generator);
+        for (int id = 0; id < batch; ++id) {
+          const size_t offset = static_cast<size_t>(id) * nm * n;
+          matrix[offset + row + static_cast<size_t>(col) * nm] = value;
+          matrix[offset + col + static_cast<size_t>(row) * nm] = value;
+        }
+      }
+    }
+    std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
+    size_t workspace_size = 0;
+    eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(),
+        reinterpret_cast<float *>(&workspace_size), nullptr, nullptr);
+    std::vector<float> workspace(workspace_size / sizeof(float));
+    eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(),
+                       eigenvalues.data(), workspace.data(), nullptr);
+    for (int id = 0; id < batch; ++id) {
+      const float *values =
+          eigenvalues.data() + static_cast<size_t>(id) * n;
+      if (!std::is_sorted(values, values + n)) return 1;
+    }
+    std::printf("automatic route N=%3d L=%2d ok\n", n, batch);
+  }
+  return 0;
+}
+
+int main(int argc, char **argv)
+{
+  if (argc == 2 && std::string(argv[1]) == "bench") return run_benchmark();
+  if (argc == 2 && std::string(argv[1]) == "bench-staged")
+    return run_staged_benchmark();
+  if (argc == 2 && std::string(argv[1]) == "bench-crossover")
+    return run_crossover_benchmark();
+  if (argc == 2 && std::string(argv[1]) == "test-routing")
+    return run_routing_test();
+  if (argc == 2 && std::string(argv[1]) == "bench-warm")
+    return run_warmup_benchmark();
+  if (argc == 2 && std::string(argv[1]) == "stress")
+    return run_stress_test();
+  const bool staged = argc == 2 && std::string(argv[1]) == "staged";
+  const bool async = argc == 2 && std::string(argv[1]) == "async";
+
+  constexpr int sizes[] = {1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512};
+  bool failed = false;
+  std::mt19937 generator(1234567);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+
+  for (int n : sizes) {
+    const int nm = n + (n & 1);
+    const int batch = staged ?
+        (n <= 32 ? 16 : (n <= 64 ? 8 :
+                         (n <= 128 ? 8 : (n <= 256 ? 2 : 1)))) :
+        (n <= 32 ? 16 : (n <= 64 ? 4 : 1));
+    std::vector<float> input(static_cast<size_t>(batch) * nm * n);
+    for (int id = 0; id < batch; ++id) {
+      for (int col = 0; col < n; ++col) {
+        for (int row = 0; row <= col; ++row) {
+          const float value = distribution(generator);
+          input[static_cast<size_t>(id) * nm * n + row +
+                static_cast<size_t>(col) * nm] = value;
+          input[static_cast<size_t>(id) * nm * n + col +
+                static_cast<size_t>(row) * nm] = value;
+        }
+      }
+    }
+
+    std::vector<float> original = input;
+    std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
+    size_t workspace = 0;
+    eigen_GPU_batch_FP(batch, nm, n, n, input.data(),
+                       reinterpret_cast<float *>(&workspace), nullptr, nullptr);
+    std::vector<float> work(workspace / sizeof(float));
+    if ((staged || async) && n >= 3) {
+      gpuJob_t job = async ?
+          eigen_GPU_batch_FP_staged_async(
+              batch, nm, n, n, input.data(), eigenvalues.data()) :
+          nullptr;
+      if (async) {
+        volatile float overlap = 0.0f;
+        for (int value = 0; value < 100000; ++value) overlap += value;
+        if (job == nullptr || eigen_GPU_batch_wait(job) != 0) return 1;
+      } else if (eigen_GPU_batch_FP_staged(
+                     batch, nm, n, n, input.data(),
+                     eigenvalues.data()) != 0) {
+        return 1;
+      }
+    } else {
+      eigen_GPU_batch_FP(batch, nm, n, n, input.data(), eigenvalues.data(),
+                         work.data(), nullptr);
+    }
+
+    float batch_residual = 0.0f;
+    float batch_orthogonality = 0.0f;
+    for (int id = 0; id < batch; ++id) {
+      const size_t start = static_cast<size_t>(id) * nm * n;
+      const std::vector<float> matrix(
+          original.begin() + start, original.begin() + start + nm * n);
+      const std::vector<float> vectors(
+          input.begin() + start, input.begin() + start + nm * n);
+      const std::vector<float> values(
+          eigenvalues.begin() + id * n,
+          eigenvalues.begin() + (id + 1) * n);
+      const bool finite_input = std::all_of(input.begin() + start,
+          input.begin() + start + nm * n, [](float value) {
+            return std::isfinite(value);
+          });
+      const bool finite_values =
+          std::all_of(values.begin(), values.end(), [](float value) {
+            return std::isfinite(value);
+          });
+      if (!finite_input || !finite_values) {
+        std::fprintf(stderr,
+                     "non-finite output for N=%d batch element=%d\n", n, id);
+        failed = true;
+      }
+      const float item_residual =
+          residual(matrix, vectors, values, nm, n);
+      const float item_orthogonality = orthogonality(vectors, nm, n);
+      if (!std::is_sorted(values.begin(), values.end())) {
+        failed = true;
+      }
+      batch_residual = std::max(batch_residual, item_residual);
+      batch_orthogonality =
+          std::max(batch_orthogonality, item_orthogonality);
+    }
+
+    const float tolerance = 2.0e-3f * static_cast<float>(n);
+    std::printf("N=%3d batch=%2d residual=%.3e orthogonality=%.3e\n",
+                n, batch, batch_residual, batch_orthogonality);
+    if (batch_residual > tolerance || batch_orthogonality > tolerance) {
+      failed = true;
+    }
+  }
+
+  return failed ? 1 : 0;
+}

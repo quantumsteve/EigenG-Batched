@@ -285,7 +285,91 @@ Makefile:
   Ryzen APU GXX: gfx90c
 
 
-5. COPYRIGHT and LICENCING
+6. Experimental Metal backend (Apple silicon, real float only)
+
+  The Metal backend is a separate, float-only implementation for macOS. It
+  does not provide CUDA/HIP double or complex routines. Input and output use
+  host-visible buffers; each call transfers the batch to a Metal shared buffer
+  and copies the eigenvectors and eigenvalues back after completion.
+
+  A full Xcode installation and its downloadable Metal Toolchain are required.
+  Select Xcode first if the command line tools are active:
+
+    sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+    xcodebuild -downloadComponent MetalToolchain
+
+  Build and run the numerical test with:
+
+    make TARGET=METAL
+    ./a.out-metal
+
+  For N < 128, the implementation is a cyclic-Jacobi solve with one Metal
+  threadgroup per matrix. Larger matrices use Accelerate's sye(v) LAPACK path
+  through the same API, avoiding the current large-matrix Jacobi performance
+  cliff. The implementation supports N <= 512 and computes all
+  eigenvalues/eigenvectors in ascending eigenvalue order. The matrix must be
+  symmetric. For custom test or application launches, EIGENG_METAL_LIB can
+  select the compiled metallib path.
+
+  Compare the batched Metal call with Accelerate/LAPACK using:
+
+    make -f Makefile_metal bench
+
+  The staged Householder/QL isolation probes can be run with:
+
+    make -f Makefile_metal probe
+
+  The probes compare serial Metal Householder reduction, implicit QL, and
+  reflector back-transformation independently with CPU references. Zero
+  repeat differences show that the staged parallel versions are deterministic.
+  At N=128, the fully parallel Householder/QL/back-transform pipeline has a
+  full residual of about 7.2e-6 and orthogonality error of about 2.9e-6.
+  The production-style three-pass batched runner can be validated independently
+  with `make TARGET=METAL test-staged`; it uses separate buffers for reflector
+  state, d/e, QL state, and eigenvectors.
+  Set `EIGENG_METAL_CUTOFF=N` to use the staged Metal solver at that matrix
+  size and above. The default remains 513, preserving Accelerate for
+  N >= 128; values 128..512 select staged Metal for larger matrices.
+  Compare both implementations with `make TARGET=METAL bench-staged`.
+  Use `EIGENG_METAL_PROFILE=1` to print GPU and wall time for the staged
+  Householder, QL, and back-transform passes. The first profile showed QL as
+  the dominant N=512 stage. A read-immutable QL sweep reduced its GPU time
+  from about 138 ms to 124 ms while preserving deterministic results.
+  The tiled Householder pass caches v/p in threadgroup memory and updates only
+  the symmetric upper triangle. On the M5 Pro this reduced the N=512
+  Householder GPU time from about 51 ms to 34 ms and total staged time from
+  about 223 ms to 206 ms.
+  QL now uses 256 threads through N=256 and 512 threads for larger matrices.
+  At N=512 it performs 843 sweeps and 226,271 rotations; adaptive width reduced
+  QL GPU time to about 106 ms and total staged time to about 186 ms.
+  `EIGENG_METAL_MIN_BATCH` limits staged Metal to sufficiently large batches.
+  `make TARGET=METAL bench-crossover` compares Jacobi, staged Metal, and
+  Accelerate. The measured crossover favors staged Metal at N=32/L=64 and
+  N=64/L=32, while small batches remain faster on Accelerate.
+  `make TARGET=METAL stress` validates diagonal, repeated, clustered,
+  ill-scaled, and padded-leading-dimension matrices through automatic routing.
+  `eigen_GPU_batch_FP_staged_async` returns an opaque gpuJob_t for staged
+  submissions; pass it to `eigen_GPU_batch_wait` before reading results. The
+  current cached-buffer implementation permits one outstanding staged job.
+  Validate overlap with `make TARGET=METAL test-async`.
+  Without overrides, the backend now selects staged Metal automatically for
+  N<=32/L>=64, N<=64/L>=32, and N<=128/L>=8. Explicit environment cutoff and
+  minimum-batch settings replace that automatic policy.
+  The staged runtime caches one Metal buffer bundle for the last exact
+  (L, nm, N) workload, avoiding repeated Metal allocations for iterative solves.
+  Production staged kernels are isolated in eigen_GPU_batch_staged.metal.
+  Serial/parallel comparison symbols are compiled only for the probe test.
+  The Jacobi runtime uses the same exact-shape reuse strategy. Run
+  `make TARGET=METAL bench-warm` to compare cold and warm repeated solves.
+
+  An initial benchmark on an Apple M5 Pro (20-core GPU) showed speedups for
+  N=4..64 around 1.98x..7.12x, with parity around N=128 and larger.
+  These figures include the current per-call Metal buffer allocation and
+  host/device transfers. The Accelerate cutoff keeps large matrices from using
+  the slower Jacobi kernel while its GPU replacement is developed.
+
+
+7. COPYRIGHT and LICENCING
 
 Please find and read LICENCE.txt.
 

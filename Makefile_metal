@@ -1,0 +1,93 @@
+DEVELOPER_DIR?=/Applications/Xcode.app/Contents/Developer
+XCRUN=DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun
+CXX=clang++
+CXXFLAGS=-std=c++17 -O3 -Wall -Wextra -D__METAL__ -DACCELERATE_NEW_LAPACK
+OBJCXXFLAGS=$(CXXFLAGS) -fobjc-arc
+LDFLAGS=-framework Metal -framework Foundation -framework Accelerate
+
+METALLIB=eigen_GPU_batch_metal.metallib
+LIB=libeigenGbatch-metal.a
+
+all: $(LIB) $(METALLIB) a.out-metal
+
+$(LIB): eigen_GPU_batch_metal.o
+	ar rcs $@ $^
+	ranlib $@
+
+eigen_GPU_batch_metal.o: eigen_GPU_batch_metal.mm eigen_GPU_batch.h gpu_arch.h
+	$(CXX) $(OBJCXXFLAGS) -c -o $@ $<
+
+eigen_GPU_batch_metal.air: eigen_GPU_batch_metal.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
+eigen_GPU_batch_staged.air: eigen_GPU_batch_staged.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
+eigen_GPU_batch_householder_probe.air: eigen_GPU_batch_householder_probe.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
+eigen_GPU_batch_ql_probe.air: eigen_GPU_batch_ql_probe.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
+eigen_GPU_batch_backtransform_probe.air: eigen_GPU_batch_backtransform_probe.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
+$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
+	$(XCRUN) metallib eigen_GPU_batch_metal.air \
+		eigen_GPU_batch_staged.air \
+		eigen_GPU_batch_householder_probe.air \
+		eigen_GPU_batch_ql_probe.air \
+		eigen_GPU_batch_backtransform_probe.air -o $@
+
+probe: eigen_householder_probe
+	./eigen_householder_probe
+
+eigen_householder_probe: eigen_householder_probe.o $(LIB) $(METALLIB)
+	$(CXX) -o $@ eigen_householder_probe.o -L. -leigenGbatch-metal $(LDFLAGS)
+
+eigen_householder_probe.o: eigen_householder_probe.cpp eigen_GPU_batch.h
+	$(CXX) $(CXXFLAGS) -DEIGENG_METAL_PROBES -c -o $@ $<
+
+a.out-metal: main_metal.o $(LIB) $(METALLIB)
+	$(CXX) -o $@ main_metal.o -L. -leigenGbatch-metal $(LDFLAGS)
+
+main_metal.o: main_metal.cpp eigen_GPU_batch.h
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+test: a.out-metal
+	./a.out-metal
+
+test-staged: a.out-metal
+	./a.out-metal staged
+
+test-async: a.out-metal
+	./a.out-metal async
+
+bench: a.out-metal
+	./a.out-metal bench
+
+bench-staged: a.out-metal
+	./a.out-metal bench-staged
+
+bench-crossover: a.out-metal
+	./a.out-metal bench-crossover
+
+test-routing: a.out-metal
+	./a.out-metal test-routing
+
+bench-warm: a.out-metal
+	./a.out-metal bench-warm
+
+stress: a.out-metal
+	./a.out-metal stress
+
+clean:
+	rm -f a.out-metal main_metal.o eigen_GPU_batch_metal.o \
+		eigen_householder_probe eigen_householder_probe.o \
+		eigen_GPU_batch_metal.air eigen_GPU_batch_householder_probe.air \
+		eigen_GPU_batch_staged.air \
+		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
+		$(METALLIB) $(LIB)
+
+.PHONY: all test test-staged test-async bench bench-staged bench-crossover bench-warm stress \
+	test-routing probe clean
