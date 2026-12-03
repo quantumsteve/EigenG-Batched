@@ -45,22 +45,72 @@ kernel void eigen_GPU_batch_CP_metal(
     v[index] = ((index % n) == (index / n)) ?
         float2(1.0f, 0.0f) : float2(0.0f, 0.0f);
   }
+
+  // Rotations are scale invariant, but |a_pq| = sqrt(x^2 + y^2) loses its
+  // low bits when x^2 and y^2 fall into the flushed denormal range, and
+  // overflows for large entries. Scale the upper triangle by a power of two
+  // near 1/max|a_ij| and unscale the eigenvalues at the end.
+  float local_largest = 0.0f;
+  for (uint col = 0; col < n; ++col) {
+    for (uint row = lane; row <= col; row += THREADS) {
+      const float2 x = a[row + size_t(col) * nm];
+      local_largest = max(local_largest, max(abs(x.x), abs(x.y)));
+    }
+  }
+  reduction[lane] = local_largest;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
+    if (lane < stride) {
+      reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float largest = reduction[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float matrix_scale = 1.0f;
+  if (largest > 0.0f) {
+    int exponent;
+    frexp(largest, exponent);
+    matrix_scale = ldexp(1.0f, clamp(-exponent, -125, 125));
+  }
+  for (uint col = 0; col < n; ++col) {
+    for (uint row = lane; row <= col; row += THREADS) {
+      a[row + size_t(col) * nm] *= matrix_scale;
+    }
+  }
   threadgroup_barrier(mem_flags::mem_device);
 
   bool converged = false;
   // The test runs before each sweep and once more after the last one.
   for (uint sweep = 0; ; ++sweep) {
-    float local_max = 0.0f;
     float local_diagonal = 0.0f;
     for (uint i = lane; i < n; i += THREADS) {
       local_diagonal += abs(a[i + size_t(i) * nm].x);
     }
+    reduction[lane] = local_diagonal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
+      if (lane < stride) reduction[lane] += reduction[lane + stride];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Relative to the matrix scale (no absolute floor); see the real kernel.
+    const float scale = reduction[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float diagonal_mean = scale / float(n);
+    // Converged when the sweep below would skip every pair: the test uses
+    // the rotation threshold itself, so a pair can never sit between the
+    // two tests and stall the iteration.
+    float local_excess = 0.0f;
     for (uint col = 0; col < n; ++col) {
+      const float acc = abs(a[col + size_t(col) * nm].x);
       for (uint row = lane; row < col; row += THREADS) {
-        local_max = max(local_max, length(a[row + size_t(col) * nm]));
+        const float threshold = params.tolerance *
+            (abs(a[row + size_t(row) * nm].x) + acc + diagonal_mean);
+        if (length(a[row + size_t(col) * nm]) > threshold)
+          local_excess = 1.0f;
       }
     }
-    reduction[lane] = local_max;
+    reduction[lane] = local_excess;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
       if (lane < stride) {
@@ -68,26 +118,14 @@ kernel void eigen_GPU_batch_CP_metal(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup float maximum;
-    if (lane == 0) maximum = reduction[0];
-    reduction[lane] = local_diagonal;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
-      if (lane < stride) reduction[lane] += reduction[lane + stride];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Relative to the matrix scale (no absolute floor); see the real kernel.
-    const float scale = reduction[0];
-    const float maximum_off_diagonal = maximum;
+    const bool any_rotation = reduction[0] != 0.0f;
     // Every lane must read the reductions before the next sweep rewrites them.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (maximum_off_diagonal <= params.tolerance * scale) {
+    if (!any_rotation) {
       converged = true;
       break;
     }
     if (sweep == params.max_sweeps) break;
-    const float diagonal_mean = scale / float(n);
 
     for (uint q = 1; q < n; ++q) {
       for (uint p = 0; p < q; ++p) {
@@ -168,7 +206,7 @@ kernel void eigen_GPU_batch_CP_metal(
     }
     for (uint i = 0; i < params.m; ++i) {
       const uint diagonal = uint(order[i]);
-      w[i] = a[diagonal + size_t(diagonal) * nm].x;
+      w[i] = a[diagonal + size_t(diagonal) * nm].x / matrix_scale;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -1395,6 +1395,69 @@ static int run_regression_test()
     }
   }
 
+  // Badly scaled complex inputs. The staged Householder step formed
+  // |x|^2 and 2/|u|^2 directly (1e-18 underflowed, 1e18 overflowed for
+  // N >= 64 and N=512 did not converge); complex Jacobi lost |a_pq| to
+  // flushed denormals at 1e-18, and its convergence test could disagree
+  // with its rotation threshold (graded N=4 never converged).
+  {
+    struct scaled {
+      const char *name;
+      bool staged;
+      int n;
+      int batch;
+      float scale;
+      bool graded;
+    };
+    const scaled cases[] = {
+        {"staged 1e-18", true, 33, 2, 1e-18f, false},
+        {"staged 1e18", true, 129, 2, 1e18f, false},
+        {"staged 1e18", true, 512, 1, 1e18f, false},
+        {"Jacobi 1e-18", false, 16, 4, 1e-18f, false},
+        {"Jacobi 1e18", false, 16, 4, 1e18f, false},
+        {"Jacobi graded", false, 4, 256, 1.0f, true}};
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    for (const scaled &test : cases) {
+      const int n = test.n, nm = n + 1, batch = test.batch;
+      std::vector<complex> original(static_cast<size_t>(batch) * nm * n);
+      for (int id = 0; id < batch; ++id) {
+        const size_t offset = static_cast<size_t>(id) * nm * n;
+        for (int col = 0; col < n; ++col)
+          for (int row = 0; row <= col; ++row) {
+            const float factor =
+                test.graded ? std::pow(10.0f, -float((row + col) % 10))
+                            : test.scale;
+            const complex value = {
+                factor * distribution(generator),
+                row == col ? 0.0f : factor * distribution(generator)};
+            original[offset + row + static_cast<size_t>(col) * nm] = value;
+            original[offset + col + static_cast<size_t>(row) * nm] =
+                complex_conjugate(value);
+          }
+      }
+      std::vector<complex> a = original;
+      std::vector<float> w(static_cast<size_t>(batch) * n);
+      int status;
+      if (test.staged) {
+        status = eigen_GPU_batch_CP_staged(batch, nm, n, n, a.data(),
+                                           w.data());
+      } else {
+        complex flag = {0, 0};
+        setenv("EIGENG_COMPLEX_STAGED", "0", 1);
+        eigen_GPU_batch_CP(batch, nm, n, n, a.data(), w.data(), &flag,
+                           nullptr);
+        unsetenv("EIGENG_COMPLEX_STAGED");
+        status = eigen_GPU_batch_last_status(nullptr);
+      }
+      char name[96];
+      std::snprintf(name, sizeof(name), "complex %s N=%d L=%d", test.name,
+                    n, batch);
+      failures += report(name, status == EIGENG_SUCCESS &&
+                                   check_complex_batch(original, a, w, batch,
+                                                       nm, n));
+    }
+  }
+
   // eigen_GPU_batch_CP_staged is public and must reject invalid arguments
   // instead of dispatching with them.
   {

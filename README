@@ -479,6 +479,15 @@ Makefile:
   below eps |T|. Before this, inputs scaled near 1e18 or 1e-18 lost all
   accuracy, and rank-one matrices such as all ones at N=512 failed to
   converge in QL; `make TARGET=METAL test-regression` covers these.
+  The complex staged Householder step does the same: it stores normalized
+  reflectors (u_{col-1} = 1), computes |x| in power-of-two-scaled units and
+  records only the phase of alpha. It previously failed for all N at 1e-18
+  and for N>=64 at 1e18 (N=512 did not converge). Complex Jacobi scales the
+  matrix by a power of two near 1/max|a_ij| before its sweeps (|a_pq| lost
+  accuracy to flushed denormals at 1e-18), and stops only when the next
+  sweep would skip every pair, so its convergence test can no longer
+  disagree with the rotation threshold (graded N=4 never converged before).
+  Neither change measurably affects time.
   Complex Jacobi uses 64 threads and writes only the referenced upper
   triangle. This reduced representative N=128/L=4 time from about 62 ms to
   38 ms, while preserving complex residual and unitarity tests.

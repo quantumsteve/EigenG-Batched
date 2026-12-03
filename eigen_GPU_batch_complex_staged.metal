@@ -26,12 +26,29 @@ inline float reduce_sum(threadgroup float *reduction, uint lane, float value)
   return total;
 }
 
+inline float reduce_max(threadgroup float *reduction, uint lane, float value)
+{
+  reduction[lane] = value;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = COMPLEX_STAGED_THREADS / 2; stride != 0; stride >>= 1) {
+    if (lane < stride)
+      reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float total = reduction[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return total;
+}
+
 // Reduces columns n-1 .. 1 of the upper triangle, right to left. For column
 // col, the reflector H = I - beta u u^H (beta real, length col) maps
 // a(0:col-1, col) to alpha e_{col-1}, alpha = -|x| x_{col-1}/|x_{col-1}|.
 // The leading col x col block is updated as A -= u w^H + w u^H with
 // p = beta A u and w = p - (beta/2) Re(u^H p) u. e(col-1) = |alpha|; the
-// phases alpha/|alpha| are recorded for the back transformation.
+// phases alpha/|alpha| are recorded for the back transformation. The stored
+// reflector is normalized to u_{col-1} = 1 and its norm is computed with
+// power-of-two rescaling, so badly scaled inputs neither underflow nor
+// overflow.
 kernel void eigen_complex_householder_staged(
     device float2 *a [[buffer(0)]],
     device float *d [[buffer(1)]],
@@ -54,6 +71,8 @@ kernel void eigen_complex_householder_staged(
   threadgroup float reduction[THREADS];
   threadgroup float2 u[COMPLEX_STAGED_MAX_N];
   threadgroup float2 w[COMPLEX_STAGED_MAX_N];
+  threadgroup float shared_beta;
+  threadgroup float2 shared_inverse;
 
   for (uint i = lane; i < n; i += THREADS) a[i + size_t(i) * nm].y = 0.0f;
   threadgroup_barrier(mem_flags::mem_device);
@@ -67,31 +86,67 @@ kernel void eigen_complex_householder_staged(
       u[r] = x;
       local += dot(x, x);
     }
-    const float norm2 = reduce_sum(reduction, lane, local);
-    if (lane == 0) {
-      const float norm = sqrt(norm2);
-      const float last = length(u[len - 1]);
-      // An already-zero column needs no reflector; record a unit phase.
-      const float2 alpha = norm == 0.0f ? float2(1.0f, 0.0f)
-          : (last == 0.0f ? float2(1.0f, 0.0f) : u[len - 1] / last) * -norm;
-      e[col - 1] = norm;
-      alphas[col - 1] = alpha;
-      if (norm != 0.0f) u[len - 1] -= alpha;
+    float norm2 = reduce_sum(reduction, lane, local);
+    // |x|^2 underflows or overflows for badly scaled columns: rescale x by a
+    // power of two near 1/max|x_r| and recompute. Uniform: every lane read
+    // the same total.
+    float scale = 1.0f;
+    if (!(norm2 >= 0x1p-100f && norm2 <= 0x1p100f)) {
+      float largest = 0.0f;
+      for (uint r = lane; r < len; r += THREADS)
+        largest = max(largest, max(abs(u[r].x), abs(u[r].y)));
+      largest = reduce_max(reduction, lane, largest);
+      norm2 = 0.0f;
+      if (largest > 0.0f) {
+        int exponent;
+        frexp(largest, exponent);
+        scale = ldexp(1.0f, clamp(-exponent, -125, 125));
+        local = 0.0f;
+        for (uint r = lane; r < len; r += THREADS) {
+          const float2 x = u[r] * scale;
+          u[r] = x;
+          local += dot(x, x);
+        }
+        norm2 = reduce_sum(reduction, lane, local);
+      }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (norm2 == 0.0f) {  // uniform: every lane read the same total
-      if (lane == 0) betas[col - 1] = 0.0f;
+    if (norm2 == 0.0f) {  // an already-zero column needs no reflector
+      if (lane == 0) {
+        betas[col - 1] = 0.0f;
+        e[col - 1] = 0.0f;
+        alphas[col - 1] = float2(1.0f, 0.0f);
+      }
       for (uint r = lane; r < len; r += THREADS) stored[r] = float2(0.0f);
       continue;
     }
-
-    local = 0.0f;
-    for (uint r = lane; r < len; r += THREADS) {
-      local += dot(u[r], u[r]);
-      stored[r] = u[r];
+    // In scaled units, u = x - alpha e_{len-1} with alpha = -|x| phase and
+    // phase = x_{len-1}/|x_{len-1}|, so u_{len-1} = phase (|x_{len-1}| + |x|).
+    // The stored reflector is v = u / u_{len-1} (v_{len-1} = 1), with
+    // beta = 2 / |v|^2 = 2 / (1 + (|x|^2 - |x_{len-1}|^2) / (|x_{len-1}| + |x|)^2).
+    if (lane == 0) {
+      const float norm = sqrt(norm2);
+      const float2 pivot = u[len - 1];
+      const float last = length(pivot);
+      float2 phase = float2(1.0f, 0.0f);
+      if (last != 0.0f) phase = pivot / last;
+      const float denominator = last + norm;
+      const float tail = max(norm2 - last * last, 0.0f);
+      shared_beta = 2.0f / (1.0f + tail / (denominator * denominator));
+      shared_inverse = conj2(phase) / denominator;
+      e[col - 1] = norm / scale;
+      alphas[col - 1] = -phase;  // only the phase of alpha is used
     }
-    const float beta = 2.0f / reduce_sum(reduction, lane, local);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float beta = shared_beta;
+    const float2 inverse = shared_inverse;
+    for (uint r = lane; r < len; r += THREADS) {
+      float2 value = mul2(u[r], inverse);
+      if (r == len - 1) value = float2(1.0f, 0.0f);
+      u[r] = value;
+      stored[r] = value;
+    }
     if (lane == 0) betas[col - 1] = beta;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // w = p = beta A u over the leading len x len Hermitian block.
     for (uint i = lane; i < len; i += THREADS) {
