@@ -683,6 +683,7 @@ static int run_complex_benchmark()
         }
       }
     }
+
     double best = 1.0e100;
     double staged_best = 1.0e100;
     for (int sample = 0; sample < 5; ++sample) {
@@ -718,6 +719,47 @@ static int run_complex_benchmark()
   return 0;
 }
 
+
+static int run_complex_routing_test()
+{
+  struct route {
+    int n;
+    int batch;
+  };
+  constexpr route routes[] = {
+      {63, 32}, {64, 15}, {64, 16},
+      {95, 8}, {96, 3}, {96, 4}, {128, 4}};
+  for (const route &test : routes) {
+    const int nm = test.n + (test.n & 1);
+    std::vector<complex> matrix(
+        static_cast<size_t>(test.batch) * nm * test.n);
+    for (int id = 0; id < test.batch; ++id) {
+      const size_t offset =
+          static_cast<size_t>(id) * nm * test.n;
+      for (int i = 0; i < test.n; ++i) {
+        matrix[offset + i + static_cast<size_t>(i) * nm] = {
+            static_cast<float>(i + 1), 0.0f};
+      }
+    }
+    std::vector<complex> input = matrix;
+    std::vector<float> values(
+        static_cast<size_t>(test.batch) * test.n);
+    size_t workspace = 0;
+    unsetenv("EIGENG_COMPLEX_STAGED");
+    eigen_GPU_batch_CP(test.batch, nm, test.n, test.n, input.data(),
+        reinterpret_cast<float *>(&workspace), nullptr, nullptr);
+    std::vector<complex> work(workspace / sizeof(complex));
+    eigen_GPU_batch_CP(test.batch, nm, test.n, test.n, input.data(),
+                       values.data(), work.data(), nullptr);
+    for (int id = 0; id < test.batch; ++id)
+      for (int i = 0; i < test.n; ++i)
+        if (std::abs(values[static_cast<size_t>(id) * test.n + i] -
+                     static_cast<float>(i + 1)) > 1.0e-3f) return 1;
+    std::printf("complex automatic route N=%3d L=%2d ok\n",
+                test.n, test.batch);
+  }
+  return 0;
+}
 
 static int run_jacobi_tuning()
 {
@@ -822,6 +864,8 @@ int main(int argc, char **argv)
     return run_jacobi_tuning();
   if (argc == 2 && std::string(argv[1]) == "bench-complex")
     return run_complex_benchmark();
+  if (argc == 2 && std::string(argv[1]) == "test-complex-routing")
+    return run_complex_routing_test();
   const bool staged = argc == 2 && std::string(argv[1]) == "staged";
   const bool async = argc == 2 && std::string(argv[1]) == "async";
 

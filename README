@@ -333,6 +333,9 @@ Makefile:
   approximately 5% faster at N=64/L=16 and 12% faster at N=128/L=4; Jacobi
   remains faster for smaller matrices. It remains opt-in while routing is
   tuned by workload shape.
+  Automatic complex routing selects staged Metal at 64<=N<96 with L>=16 and
+  N>=96 with L>=4. Set EIGENG_COMPLEX_STAGED=1 to force staged Metal or 0 to
+  force Jacobi.
   Jacobi defaults are 32 sweeps with tolerance 8*float-epsilon for real float
   and 4*float-epsilon for complex float. Override with
   EIGENG_METAL_REAL_TOL/SWEEPS and EIGENG_METAL_COMPLEX_TOL/SWEEPS.

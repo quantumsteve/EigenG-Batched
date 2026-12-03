@@ -57,6 +57,9 @@ test-complex:
 test-complex-staged:
 	make -f $(MAKEFILE) test-complex-staged
 
+test-complex-routing:
+	make -f $(MAKEFILE) test-complex-routing
+
 reflector-complex:
 	make -f $(MAKEFILE) reflector-complex
 
@@ -65,6 +68,6 @@ bench-complex:
 
 check:
 	make -f $(MAKEFILE) test test-staged test-async test-async-pool \
-		test-routing probe reflector-complex stress test-complex \
+		test-routing test-complex-routing probe reflector-complex stress test-complex \
 		test-complex-staged
 

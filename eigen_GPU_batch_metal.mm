@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -1083,6 +1084,29 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       const size_t offset = static_cast<size_t>(batch) * nm;
       w[static_cast<size_t>(batch) * m] = a[offset].x;
       a[offset] = {1.0f, 0.0f};
+    }
+    return;
+  }
+
+  const char *complex_policy = std::getenv("EIGENG_COMPLEX_STAGED");
+  const bool force_staged =
+      complex_policy != nullptr &&
+      (std::strcmp(complex_policy, "1") == 0 ||
+       std::strcmp(complex_policy, "true") == 0);
+  const bool force_jacobi =
+      complex_policy != nullptr &&
+      (std::strcmp(complex_policy, "0") == 0 ||
+       std::strcmp(complex_policy, "false") == 0);
+  const bool automatic_staged =
+      complex_policy == nullptr &&
+      ((n >= 64 && n < 96 && L >= 16) ||
+       (n >= 96 && L >= 4));
+  if ((force_staged || automatic_staged) && !force_jacobi) {
+    const int status =
+        eigen_GPU_batch_CP_staged(L, nm, n, m, a, w);
+    if (status != 0) {
+      std::fprintf(stderr,
+                   "EigenG Metal staged complex solve error: %d\n", status);
     }
     return;
   }

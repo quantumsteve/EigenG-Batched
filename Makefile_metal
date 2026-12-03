@@ -107,6 +107,9 @@ test-complex: a.out-metal
 test-complex-staged: a.out-metal
 	./a.out-metal complex-staged
 
+test-complex-routing: a.out-metal
+	./a.out-metal test-complex-routing
+
 bench-complex: a.out-metal
 	./a.out-metal bench-complex
 
@@ -114,7 +117,7 @@ tune-jacobi: a.out-metal
 	/usr/bin/time -p ./a.out-metal tune-jacobi
 
 check: test test-staged test-async test-async-pool test-routing probe \
-	reflector-complex test-complex-staged stress \
+	reflector-complex test-complex-staged test-complex-routing stress \
 	test-complex
 
 clean:
