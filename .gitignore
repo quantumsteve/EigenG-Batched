@@ -16,3 +16,5 @@ fortran
 .vscode/
 *.air
 *.metallib
+complex_reflector_probe
+eigen_householder_probe

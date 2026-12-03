@@ -6,6 +6,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <Accelerate/Accelerate.h>
@@ -871,7 +872,8 @@ static float max_abs(const std::vector<float> &a, size_t offset, size_t count)
 static bool check_real_batch(const std::vector<float> &original,
                              const std::vector<float> &vectors,
                              const std::vector<float> &values,
-                             int batch, int nm, int n, int m)
+                             int batch, int nm, int n, int m,
+                             bool verbose = true)
 {
   const float epsilon = std::numeric_limits<float>::epsilon();
   for (int id = 0; id < batch; ++id) {
@@ -904,9 +906,10 @@ static bool check_real_batch(const std::vector<float> &original,
     }
     if (residual_max > 64.0f * n * epsilon * norm ||
         orthogonality_max > 64.0f * n * epsilon) {
-      std::printf("    matrix %d: residual/|A| = %g, orthogonality = %g\n",
-                  id, norm > 0 ? residual_max / norm : residual_max,
-                  orthogonality_max);
+      if (verbose)
+        std::printf("    matrix %d: residual/|A| = %g, orthogonality = %g\n",
+                    id, norm > 0 ? residual_max / norm : residual_max,
+                    orthogonality_max);
       return false;
     }
   }
@@ -1100,6 +1103,158 @@ static int run_regression_test()
            check_real_batch(original[job], a[job], w[job], batch, nm, n, n);
     }
     failures += report("sync staged call with pool exhausted", ok);
+  }
+
+  // Staged paths with m < n must write exactly m eigenvalues per matrix.
+  {
+    const int n = 64, nm = 65, batch = 32, m = 10, guard = 64;
+    std::vector<float> a = random_symmetric(generator, batch, nm, n, 1.0f);
+    const std::vector<float> original = a;
+    const float sentinel = 12345.0f;
+    std::vector<float> w(static_cast<size_t>(batch) * m + guard, sentinel);
+    eigen_GPU_batch_FP(batch, nm, n, m, a.data(), w.data(), &workspace_flag,
+                       nullptr);
+    bool ok = true;
+    for (int i = 0; i < guard; ++i)
+      ok = ok && w[static_cast<size_t>(batch) * m + i] == sentinel;
+    ok = ok && check_real_batch(original, a, w, batch, nm, n, m);
+    failures += report("real staged N=64 L=32 m=10 (no w overflow)", ok);
+  }
+
+  // eigen_GPU_batch_CP_staged is public and must reject invalid arguments
+  // instead of dispatching with them.
+  {
+    complex value[4] = {};
+    float w[4] = {};
+    const bool ok =
+        eigen_GPU_batch_CP_staged(0, 2, 2, 2, value, w) != 0 &&
+        eigen_GPU_batch_CP_staged(1, 1, 2, 2, value, w) != 0 &&
+        eigen_GPU_batch_CP_staged(1, 2, 2, 3, value, w) != 0 &&
+        eigen_GPU_batch_CP_staged(1, 600, 513, 513, value, w) != 0 &&
+        eigen_GPU_batch_CP_staged(1, 2, 2, 2, nullptr, w) != 0 &&
+        eigen_GPU_batch_CP_staged(1, 2, 2, 2, value, nullptr) != 0;
+    failures += report("complex staged rejects invalid arguments", ok);
+  }
+
+  // Jacobi parameters (sweeps, tolerance) were cached with the buffers, so
+  // a change of EIGENG_METAL_REAL_SWEEPS after the first call of a shape
+  // was ignored. One sweep cannot converge N=24; the default must.
+  {
+    const int n = 24, nm = 25, batch = 3;
+    const std::vector<float> input =
+        random_symmetric(generator, batch, nm, n, 1.0f);
+    std::vector<float> a = input;
+    std::vector<float> w(static_cast<size_t>(batch) * n);
+    setenv("EIGENG_METAL_REAL_SWEEPS", "1", 1);
+    eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
+                       nullptr);
+    const bool one_sweep_inaccurate =
+        !check_real_batch(input, a, w, batch, nm, n, n, false);
+    unsetenv("EIGENG_METAL_REAL_SWEEPS");
+    a = input;
+    eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
+                       nullptr);
+    failures += report(
+        "Jacobi parameters refreshed per call",
+        one_sweep_inaccurate &&
+            check_real_batch(input, a, w, batch, nm, n, n));
+  }
+
+  // Concurrent calls: the Jacobi path shared one global buffer set without
+  // a lock, and staged bundles were reshaped outside the pool mutex. Each
+  // thread solves its own shape repeatedly; more threads than pool bundles
+  // also exercises the temporary-bundle path.
+  {
+    struct shape { int n; int batch; };
+    const shape jacobi_shapes[] = {{8, 4}, {16, 4}, {24, 2}, {32, 2}};
+    const shape staged_shapes[] = {{16, 64}, {24, 64}, {32, 64}, {40, 32},
+                                   {48, 32}, {64, 32}};
+    for (const bool staged : {false, true}) {
+      const shape *shapes = staged ? staged_shapes : jacobi_shapes;
+      const int count = staged ? 6 : 4;
+      std::vector<std::vector<float>> inputs(count);
+      for (int t = 0; t < count; ++t)
+        inputs[t] = random_symmetric(generator, shapes[t].batch,
+                                     shapes[t].n + 1, shapes[t].n, 1.0f);
+      std::vector<int> thread_ok(count, 1);
+      std::vector<std::thread> threads;
+      for (int t = 0; t < count; ++t) {
+        threads.emplace_back([&, t] {
+          const int n = shapes[t].n, nm = n + 1, batch = shapes[t].batch;
+          float flag = 0.0f;
+          for (int repeat = 0; repeat < 8 && thread_ok[t]; ++repeat) {
+            std::vector<float> a = inputs[t];
+            std::vector<float> w(static_cast<size_t>(batch) * n);
+            if (staged) {
+              if (eigen_GPU_batch_FP_staged(batch, nm, n, n, a.data(),
+                                            w.data()) != 0) {
+                thread_ok[t] = 0;
+                break;
+              }
+            } else {
+              eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &flag,
+                                 nullptr);
+            }
+            thread_ok[t] =
+                check_real_batch(inputs[t], a, w, batch, nm, n, n);
+          }
+        });
+      }
+      for (std::thread &thread : threads) thread.join();
+      bool ok = true;
+      for (int t = 0; t < count; ++t) ok = ok && thread_ok[t];
+      failures += report(staged ? "concurrent staged calls, mixed shapes"
+                                : "concurrent Jacobi calls, mixed shapes",
+                         ok);
+    }
+  }
+
+  // The complex Householder kernel copied work back into a without a
+  // barrier. Repeated staged solves of one input must be bitwise identical
+  // and accurate.
+  for (const int n : {96, 128, 200}) {
+    const int nm = n + 1, batch = 4;
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    std::vector<complex> input(static_cast<size_t>(batch) * nm * n, {0, 0});
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        for (int row = 0; row < col; ++row) {
+          const complex value = {distribution(generator),
+                                 distribution(generator)};
+          input[offset + row + static_cast<size_t>(col) * nm] = value;
+          input[offset + col + static_cast<size_t>(row) * nm] =
+              complex_conjugate(value);
+        }
+        input[offset + col + static_cast<size_t>(col) * nm] =
+            {distribution(generator), 0.0f};
+      }
+    }
+    std::vector<complex> first;
+    std::vector<float> first_w;
+    bool ok = true;
+    for (int repeat = 0; repeat < 10 && ok; ++repeat) {
+      std::vector<complex> a = input;
+      std::vector<float> w(static_cast<size_t>(batch) * n);
+      ok = eigen_GPU_batch_CP_staged(batch, nm, n, n, a.data(),
+                                     w.data()) == 0;
+      if (!ok) break;
+      if (repeat == 0) {
+        ok = check_complex_batch(input, a, w, batch, nm, n);
+        first = a;
+        first_w = w;
+      } else {
+        ok = std::memcmp(a.data(), first.data(),
+                         a.size() * sizeof(complex)) == 0 &&
+             std::memcmp(w.data(), first_w.data(),
+                         w.size() * sizeof(float)) == 0;
+        if (!ok) std::printf("    repeat %d differs from the first\n", repeat);
+      }
+    }
+    char name[96];
+    std::snprintf(name, sizeof(name),
+                  "complex staged N=%d deterministic over 10 repeats", n);
+    failures += report(name, ok);
   }
 
   std::printf("%d regression failure(s)\n", failures);
