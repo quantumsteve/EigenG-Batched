@@ -549,9 +549,10 @@ static int run_routing_test()
 {
   struct route { int n; int batch; };
   constexpr route routes[] = {
-      {7, 511},  {7, 512},  {8, 127},  {8, 128},  {15, 127}, {16, 63},
-      {16, 64},  {23, 64},  {24, 31},  {24, 32},  {32, 128}, {33, 128},
-      {63, 31},  {64, 15},  {64, 16},  {128, 15}, {256, 16}};
+      {7, 511},  {7, 512},  {8, 127},  {8, 128},  {15, 127}, {15, 128},
+      {16, 31},  {16, 32},  {16, 255}, {16, 256}, {24, 256}, {25, 256},
+      {31, 31},  {31, 32},  {32, 15},  {32, 16},  {63, 15},  {63, 16},
+      {64, 7},   {64, 8},   {128, 7},  {256, 8}};
   std::mt19937 generator(314159);
   for (const route &test : routes) {
     const int n = test.n, batch = test.batch, nm = n + (n & 1);
@@ -932,10 +933,10 @@ static int run_complex_routing_test()
   };
   // Both sides of each automatic-routing threshold.
   constexpr route routes[] = {
-      {7, 128},   {8, 127},  {8, 128},   {24, 255}, {24, 256}, {25, 256},
-      {16, 31},   {16, 32},  {31, 32},   {32, 15},  {32, 16},  {47, 4},
-      {48, 4},    {63, 16},  {64, 7},    {64, 8},   {191, 7},  {191, 8},
-      {192, 3},   {192, 4}};
+      {7, 255},   {7, 256},  {8, 127},   {8, 128},  {15, 255}, {15, 256},
+      {16, 256},  {16, 31},  {16, 32},   {23, 32},  {24, 15},  {24, 16},
+      {47, 15},   {47, 16},  {48, 7},    {48, 8},   {95, 7},   {95, 8},
+      {96, 3},    {96, 4},   {255, 3},   {255, 4},  {256, 1},  {256, 2}};
   for (const route &test : routes) {
     const int nm = test.n + (test.n & 1);
     std::vector<complex> matrix(
@@ -1502,7 +1503,7 @@ static int run_regression_test()
         {"staged", 2, 64, "1"},       {"staged", 32, 64, nullptr},
         {"staged", 128, 8, "1"},      {"ssyev", 16, 2, nullptr},
         {"ssyevd", 64, 2, nullptr},   {"ssyevd", 128, 2, nullptr},
-        {"auto Jacobi", 16, 128, nullptr}};
+        {"auto Jacobi", 16, 256, nullptr}};
     for (const route &test : routes) {
       const int n = test.n, nm = n + 1, batch = test.batch;
       const std::vector<float> original =

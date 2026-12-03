@@ -320,9 +320,9 @@ Makefile:
   The backend selects among a cyclic-Jacobi Metal solver, a staged
   Householder/QL Metal solver, and Accelerate LAPACK (ssyev below N=32,
   ssyevd from N=32). Without overrides, real matrices use Metal Jacobi for
-  N<8 with L>=512 and for 8<=N<=32 with L>=128; staged Metal for 16<=N<24
-  with L>=64, 24<=N<64 with L>=32 and N>=64 with L>=16; and Accelerate
-  otherwise. These thresholds were measured on an Apple M5 Pro with
+  N<8 with L>=512, 8<=N<16 with L>=128 and 16<=N<=24 with L>=256; staged
+  Metal for 16<=N<32 with L>=32, 32<=N<64 with L>=16 and N>=64 with L>=8;
+  and Accelerate otherwise. These thresholds were measured on an Apple M5 Pro with
   `make TARGET=METAL bench-real-crossover`, which times all four solvers
   over an N x L grid; the previous rule was on average 14x slower than the
   fastest solver over that grid (up to 200x for single small matrices).
@@ -337,9 +337,9 @@ Makefile:
   Complex matrices are routed among the staged Householder/QL Metal
   solver, Metal Jacobi, and Accelerate (cheev below N=48, cheevd from N=48;
   cheevd is 1.2x-1.5x faster there). Without overrides, Metal Jacobi is
-  selected for N<=24 with L>=256; staged Metal for 8<=N<16 with L>=128,
-  16<=N<32 with L>=32, 32<=N<64 with L>=16, 64<=N<192 with L>=8 and N>=192
-  with L>=4; Accelerate otherwise. These thresholds were measured on an
+  selected for N<16 with L>=256; staged Metal for 8<=N<16 with L>=128,
+  16<=N<24 with L>=32, 24<=N<48 with L>=16, 48<=N<96 with L>=8,
+  96<=N<256 with L>=4 and N>=256 with L>=2; Accelerate otherwise. These thresholds were measured on an
   Apple M5 Pro with `make TARGET=METAL bench-complex-crossover`, which times
   all four solvers over an N x L grid. Set EIGENG_COMPLEX_STAGED=1 to force
   staged Metal or 0 to force Jacobi.
@@ -440,12 +440,24 @@ Makefile:
   the symmetric upper triangle. On the M5 Pro this reduced the N=512
   Householder GPU time from about 51 ms to 34 ms and total staged time from
   about 223 ms to 206 ms.
-  QL now uses 256 threads through N=256 and 512 threads for larger matrices.
-  At N=512 it performs 843 sweeps and 226,271 rotations; adaptive width reduced
-  QL GPU time to about 106 ms and total staged time to about 186 ms.
+  Using 512 threads for N>256 (256 below) reduced N=512 QL GPU time to
+  about 106 ms and total staged time to about 186 ms; QL now sizes its
+  threadgroup as one simdgroup plus one thread per row (see below).
   The QL sweep now records its rotations and applies them to each row of the
   eigenvector matrix in one pass, and the final sort applies its column swaps
   in parallel; this reduced N=32 QL GPU time from about 1.9 ms to 0.3 ms.
+  QL now splits the work inside each threadgroup. Simdgroup 0 runs the serial
+  recurrence: its lanes search for the next split 32 entries at a time,
+  then run each sweep in lockstep with d[i], e[i] carried in registers. The
+  other simdgroups meanwhile apply the previous pass of sweeps to their own
+  rows of z, with one row per thread and double-buffered rotations. A pass
+  holds up to four sweeps (three at N=512, limited by threadgroup memory),
+  and the consumers apply all of them in one sweep over each row, so z is
+  read and written once per pass. EIGENG_QL_SWEEPS=1..4 caps the sweeps per
+  pass. QL GPU time fell from about 2.2 ms to 0.13 ms at N=32/L=64, 6.9 ms
+  to 1.6 ms at N=128/L=64, 30 ms to 8.4 ms at N=256/L=64 and 93 ms to
+  23 ms at N=512/L=8, and the routing thresholds above moved toward staged
+  Metal.
   The back transformation computes each reflector's beta once per matrix and
   gives each eigenvector column to one simdgroup, which keeps the column in
   registers for the whole reflector sequence. Back-transform GPU time fell

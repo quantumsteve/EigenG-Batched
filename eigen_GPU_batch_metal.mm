@@ -547,14 +547,68 @@ eigen_GPU_batch_ql_probe(const int n, float *d, float *e, float *z)
   return *static_cast<int *>([error_buffer contents]);
 }
 
+// Threads for eigen_ql_staged: one producer simdgroup plus one consumer
+// thread per row of z where the pipeline allows it.
+static NSUInteger ql_thread_count(const int n)
+{
+  const NSUInteger simd = [ql_parallel_pipeline threadExecutionWidth];
+  const NSUInteger limit = [ql_parallel_pipeline maxTotalThreadsPerThreadgroup];
+  NSUInteger threads = simd + static_cast<NSUInteger>(n);
+  threads = (threads + simd - 1) / simd * simd;
+  threads = std::max<NSUInteger>(threads, 2 * simd);
+  return std::min(threads, limit / simd * simd);
+}
+
+// Parameters of eigen_ql_staged (staged_ql_params in the kernel).
+struct ql_staged_parameters {
+  uint32_t n;
+  uint32_t max_iterations;
+  uint32_t sweeps_per_pass;
+};
+
+// QL sweeps the kernel applies to z per pass (1 .. 4, QL_MAX_SWEEPS): the
+// most that fit in threadgroup memory beside the kernel's static arrays.
+// More sweeps per pass cut the traffic to z; on the M5 Pro this was never
+// slower, and 1.8x faster for N=256 L=64. Each sweep takes 4 (n + 8)
+// floats. EIGENG_QL_SWEEPS lowers the maximum, for tuning.
+static uint32_t ql_sweeps_per_pass(const int n)
+{
+  uint32_t sweeps = 4;
+  if (const char *value = std::getenv("EIGENG_QL_SWEEPS")) {
+    const long requested = std::strtol(value, nullptr, 10);
+    if (requested >= 1 && requested <= 4)
+      sweeps = static_cast<uint32_t>(requested);
+  }
+  const NSUInteger limit = [device maxThreadgroupMemoryLength];
+  const NSUInteger fixed = [ql_parallel_pipeline staticThreadgroupMemoryLength];
+  const NSUInteger per_sweep =
+      4 * sizeof(float) * (static_cast<NSUInteger>(n) + 8);
+  while (sweeps > 1 && fixed + sweeps * per_sweep > limit) --sweeps;
+  return sweeps;
+}
+
+static ql_staged_parameters ql_parameters_for(const int n)
+{
+  return {static_cast<uint32_t>(n), 256, ql_sweeps_per_pass(n)};
+}
+
+// Threadgroup buffer 0 of eigen_ql_staged: the double-buffered rotations,
+// 4 sweeps_per_pass (n + 8) floats (n plus QL_PAD = 4 on each side),
+// rounded up to Metal's 16-byte granularity.
+static NSUInteger ql_shared_bytes(const ql_staged_parameters &params)
+{
+  const NSUInteger bytes = 4 * params.sweeps_per_pass * sizeof(float) *
+                           (static_cast<NSUInteger>(params.n) + 8);
+  return (bytes + 15) / 16 * 16;
+}
+
 extern "C" int
 eigen_GPU_batch_ql_parallel_probe(const int n, float *d, float *e, float *z)
 {
   if (report_probe_error()) return 1;
-  struct {
-    uint32_t n;
-    uint32_t max_iterations;
-  } params = {static_cast<uint32_t>(n), 256};
+  if (n < 1 || n > 512 || d == nullptr || e == nullptr || z == nullptr)
+    return 2;  // eigen_ql_staged holds d and e in 512-entry arrays
+  const ql_staged_parameters params = ql_parameters_for(n);
 
   id<MTLBuffer> diagonal = [device
       newBufferWithBytes:d length:sizeof(float) * n
@@ -582,7 +636,8 @@ eigen_GPU_batch_ql_parallel_probe(const int n, float *d, float *e, float *z)
   [encoder setBuffer:error_buffer offset:0 atIndex:3];
   [encoder setBuffer:statistics offset:0 atIndex:4];
   [encoder setBuffer:parameter_buffer offset:0 atIndex:5];
-  const NSUInteger ql_threads = n > 256 ? 512 : 256;
+  const NSUInteger ql_threads = ql_thread_count(n);
+  [encoder setThreadgroupMemoryLength:ql_shared_bytes(params) atIndex:0];
   [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
          threadsPerThreadgroup:MTLSizeMake(ql_threads, 1, 1)];
   [encoder endEncoding];
@@ -712,10 +767,7 @@ submit_staged_job(const int L, const int nm, const int n,
     uint32_t n;
   } matrix_params = {
       static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
-  struct {
-    uint32_t n;
-    uint32_t max_iterations;
-  } ql_params = {static_cast<uint32_t>(n), 256};
+  const ql_staged_parameters ql_params = ql_parameters_for(n);
 
   const size_t matrix_count = static_cast<size_t>(L) * nm * n;
   const size_t vector_count = static_cast<size_t>(L) * n * n;
@@ -806,8 +858,9 @@ submit_staged_job(const int L, const int nm, const int n,
     [ql setBuffer:vectors offset:0 atIndex:2];
     [ql setBuffer:ql_errors offset:0 atIndex:3];
     [ql setBuffer:ql_statistics offset:0 atIndex:4];
-    [ql setBuffer:ql_parameters offset:0 atIndex:5];
-    const NSUInteger ql_threads = n > 256 ? 512 : 256;
+    [ql setBytes:&ql_params length:sizeof(ql_params) atIndex:5];
+    const NSUInteger ql_threads = ql_thread_count(n);
+    [ql setThreadgroupMemoryLength:ql_shared_bytes(ql_params) atIndex:0];
     [ql dispatchThreadgroups:MTLSizeMake(L, 1, 1)
        threadsPerThreadgroup:MTLSizeMake(ql_threads, 1, 1)];
     [ql endEncoding];
@@ -1021,12 +1074,12 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
   if (automatic_policy) {
     if (n < 8) {
       route = L >= 512 ? real_route::jacobi : real_route::accelerate;
-    } else if (n <= 32 && L >= 128) {
-      route = real_route::jacobi;
     } else if (n < 16) {
-      route = real_route::accelerate;
+      route = L >= 128 ? real_route::jacobi : real_route::accelerate;
+    } else if (n <= 24 && L >= 256) {
+      route = real_route::jacobi;
     } else {
-      const int staged_batch = n < 24 ? 64 : n < 64 ? 32 : 16;
+      const int staged_batch = n < 32 ? 32 : n < 64 ? 16 : 8;
       route = L >= staged_batch ? real_route::staged
                                 : real_route::accelerate;
     }
@@ -1251,12 +1304,12 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
   // Automatic routing (measured on an M5 Pro with bench-complex-crossover):
   // Metal Jacobi for small matrices in very large batches, staged Metal for
   // batches large enough to fill the GPU, Accelerate otherwise.
-  const bool automatic_jacobi = n <= 24 && L >= 256;
+  const bool automatic_jacobi = n < 16 && L >= 256;
   const bool automatic_staged =
       !automatic_jacobi &&
-      ((n >= 8 && n < 16 && L >= 128) || (n >= 16 && n < 32 && L >= 32) ||
-       (n >= 32 && n < 64 && L >= 16) || (n >= 64 && n < 192 && L >= 8) ||
-       (n >= 192 && L >= 4));
+      ((n >= 8 && n < 16 && L >= 128) || (n >= 16 && n < 24 && L >= 32) ||
+       (n >= 24 && n < 48 && L >= 16) || (n >= 48 && n < 96 && L >= 8) ||
+       (n >= 96 && n < 256 && L >= 4) || (n >= 256 && L >= 2));
   const bool use_staged =
       force_staged || (complex_policy == nullptr && automatic_staged);
   const bool use_jacobi =
@@ -1435,8 +1488,7 @@ eigen_GPU_batch_CP_staged(const int L, const int nm, const int n, const int m,
 
   struct { uint32_t nm; uint32_t n; } matrix_params = {
       static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
-  struct { uint32_t n; uint32_t max_iterations; } ql_params = {
-      static_cast<uint32_t>(n), 256};
+  const ql_staged_parameters ql_params = ql_parameters_for(n);
   const size_t matrix_count = static_cast<size_t>(L) * nm * n;
   const size_t vector_count = static_cast<size_t>(L) * n * n;
   const size_t diagonal_count = static_cast<size_t>(L) * n;
@@ -1511,9 +1563,10 @@ eigen_GPU_batch_CP_staged(const int L, const int nm, const int n, const int m,
     [encoder setBuffer:buffers->real_vectors offset:0 atIndex:2];
     [encoder setBuffer:buffers->ql_errors offset:0 atIndex:3];
     [encoder setBuffer:buffers->ql_statistics offset:0 atIndex:4];
-    [encoder setBuffer:buffers->ql_parameters offset:0 atIndex:5];
+    [encoder setBytes:&ql_params length:sizeof(ql_params) atIndex:5];
+    [encoder setThreadgroupMemoryLength:ql_shared_bytes(ql_params) atIndex:0];
     [encoder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(n > 256 ? 512 : 256, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(ql_thread_count(n), 1, 1)];
     [encoder endEncoding];
   };
   auto encode_backtransform = [&](id<MTLCommandBuffer> command) {
