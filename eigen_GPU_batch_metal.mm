@@ -454,17 +454,42 @@ eigen_GPU_batch_complex_reflector_probe(
   return 0;
 }
 
-// Threads for eigen_householder_staged, measured on an M5 Pro: 512 where
-// few threadgroups share a core (N > 256 always fills one core's
-// threadgroup memory; small batches), 256 otherwise (more resident
-// threadgroups per core). At N=512/L=8 512 threads take 11.4 ms instead
-// of 18.9 ms; at N=256/L=64, 6.1 ms instead of 6.9 ms.
+// Threads per matrix for the Householder kernels: about 8192 threads over
+// the batch (8192 / L per matrix, a power of two), at least n and at most
+// 8 n per matrix and within 32 .. 512. Large batches keep more matrices
+// resident per core; small ones spread each matrix over more simdgroups.
+// Measured on an M5 Pro (real, against the previous fixed 256/512):
+// N=16/L=1024 0.19 ms against 0.63 ms, N=64/L=1024 2.4 against 3.4 ms,
+// N=128/L=256 3.4 against 3.9 ms; the complex kernel behaves alike.
+static NSUInteger householder_threads_for(
+    const int n, const int L, id<MTLComputePipelineState> pipeline)
+{
+  auto floor_power_of_two = [](NSUInteger x) {
+    NSUInteger p = 1;
+    while (p * 2 <= x) p *= 2;
+    return p;
+  };
+  const NSUInteger lower = std::max<NSUInteger>(
+      32, floor_power_of_two(static_cast<NSUInteger>(std::max(n, 1))));
+  const NSUInteger upper = std::min<NSUInteger>(
+      512, std::max<NSUInteger>(
+               32, floor_power_of_two(8 * static_cast<NSUInteger>(n))));
+  const NSUInteger wanted = std::clamp(
+      floor_power_of_two(std::max<NSUInteger>(
+          1, 8192 / static_cast<NSUInteger>(L))),
+      lower, upper);
+  const NSUInteger limit = [pipeline maxTotalThreadsPerThreadgroup] / 32 * 32;
+  return std::min(wanted, limit);
+}
+
 static NSUInteger householder_thread_count(const int n, const int L)
 {
-  const NSUInteger wanted = (n > 256 || (n > 64 && L < 32)) ? 512 : 256;
-  const NSUInteger limit =
-      [householder_parallel_pipeline maxTotalThreadsPerThreadgroup] / 32 * 32;
-  return std::min(wanted, limit);
+  return householder_threads_for(n, L, householder_parallel_pipeline);
+}
+
+static NSUInteger complex_householder_thread_count(const int n, const int L)
+{
+  return householder_threads_for(n, L, complex_householder_pipeline);
 }
 
 // Threadgroup buffer 0 of eigen_householder_staged: (6 + 8) n floats
@@ -475,32 +500,6 @@ static NSUInteger householder_shared_bytes(const int n)
   return (bytes + 15) / 16 * 16;
 }
 
-// eigen_complex_householder_staged: about 8192 threads over the batch
-// (8192 / L per matrix, a power of two), at least n and at most 8 n per
-// matrix and within 32 .. 512. Large batches keep more matrices resident
-// per core; small ones spread each matrix over more simdgroups. Measured on
-// an M5 Pro: at N=16/L=1024 32 threads take 0.20 ms against 0.56 ms with
-// 256, at N=96/L=8 512 take 0.34 ms against 0.51 ms with 128.
-static NSUInteger complex_householder_thread_count(const int n, const int L)
-{
-  auto floor_power_of_two = [](NSUInteger x) {
-    NSUInteger p = 1;
-    while (p * 2 <= x) p *= 2;
-    return p;
-  };
-  const NSUInteger lower = std::max<NSUInteger>(
-      32, floor_power_of_two(static_cast<NSUInteger>(n)));
-  const NSUInteger upper = std::min<NSUInteger>(
-      512, std::max<NSUInteger>(
-               32, floor_power_of_two(8 * static_cast<NSUInteger>(n))));
-  const NSUInteger wanted = std::clamp(
-      floor_power_of_two(std::max<NSUInteger>(
-          1, 8192 / static_cast<NSUInteger>(L))),
-      lower, upper);
-  const NSUInteger limit =
-      [complex_householder_pipeline maxTotalThreadsPerThreadgroup] / 32 * 32;
-  return std::min(wanted, limit);
-}
 
 // Threadgroup buffer 0 of eigen_complex_householder_staged:
 // (10 + 2 partials) n floats with partials = 8 for n <= 256 and 2 above

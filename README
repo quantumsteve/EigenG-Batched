@@ -503,10 +503,16 @@ Makefile:
   A v (the symmetric half through per-lane registers). The next reflector's
   row is kept in threadgroup memory instead of being read back, and the
   reductions use simd_sum, so a step needs about seven barriers instead of
-  about thirty. It uses 512 threads for N>256 and for N>64 with L<32, 256
-  otherwise. Householder GPU time fell from about 1.2 ms to 0.46 ms at
+  about thirty. Householder GPU time fell from about 1.2 ms to 0.46 ms at
   N=128/L=1, 4.4 ms to 1.8 ms at N=256/L=1, 8.6 ms to 6.4 ms at N=256/L=64
   and 36 ms to 11.8 ms at N=512/L=8 (total staged time 65 ms -> 41 ms).
+  Its threadgroup size now follows the batch, as for the complex kernel:
+  about 8192 threads in all, between N and 8N (and 32 .. 512) per matrix
+  (previously 512 for N>256 and for N>64 with L<32, 256 otherwise). That
+  cut Householder GPU time from 0.86 to 0.23 ms at N=16/L=1024, 0.50 to
+  0.10 ms at N=24/L=256, 1.1 to 0.59 ms at N=32/L=1024, 3.4 to 2.4 ms at
+  N=64/L=1024 and 3.7 to 3.4 ms at N=128/L=256; from N=256 up it picks
+  the same sizes as before.
   Reflectors are stored normalized (v_0 = 1), and both the Householder norm
   and QL work in power-of-two-scaled units; QL also splits off-diagonals
   below eps |T|. Before this, inputs scaled near 1e18 or 1e-18 lost all
