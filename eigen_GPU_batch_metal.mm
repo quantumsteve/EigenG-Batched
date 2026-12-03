@@ -187,6 +187,10 @@ struct jacobi_buffer_bundle {
 
 static jacobi_buffer_bundle jacobi_buffers;
 static std::mutex jacobi_mutex;
+// Complex Jacobi keeps its own bundle (complex elements, its own kernel), so
+// alternating real and complex calls of one shape do not reallocate.
+static jacobi_buffer_bundle complex_jacobi_buffers;
+static std::mutex complex_jacobi_mutex;
 
 thread_local int last_status = EIGENG_SUCCESS;
 thread_local int last_matrix = -1;
@@ -1433,15 +1437,6 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       sizeof(float) * static_cast<size_t>(L) * m;
   const size_t vector_size =
       sizeof(gpuFloatComplex) * static_cast<size_t>(L) * n * n;
-  id<MTLBuffer> matrix = [device
-      newBufferWithBytes:a length:matrix_size
-                 options:MTLResourceStorageModeShared];
-  id<MTLBuffer> eigenvalues = [device
-      newBufferWithLength:eigenvalue_size
-                  options:MTLResourceStorageModeShared];
-  id<MTLBuffer> vectors = [device
-      newBufferWithLength:vector_size
-                  options:MTLResourceStorageModeShared];
   struct {
     uint32_t L;
     uint32_t nm;
@@ -1454,18 +1449,43 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       static_cast<uint32_t>(n), static_cast<uint32_t>(m),
       jacobi_sweeps("EIGENG_METAL_COMPLEX_SWEEPS"),
       jacobi_tolerance("EIGENG_METAL_COMPLEX_TOL", 4.0f)};
-  id<MTLBuffer> parameters = [device
-      newBufferWithBytes:&params length:sizeof(params)
-                 options:MTLResourceStorageModeShared];
-  id<MTLBuffer> converged_buffer = [device
-      newBufferWithLength:sizeof(int) * static_cast<size_t>(L)
-                  options:MTLResourceStorageModeShared];
+  std::lock_guard<std::mutex> jacobi_lock(complex_jacobi_mutex);
+  jacobi_buffer_bundle &buffers = complex_jacobi_buffers;
+  if (buffers.L != L || buffers.nm != nm || buffers.n != n ||
+      buffers.m != m || buffers.matrix == nil) {
+    buffers = {};
+    buffers.L = L;
+    buffers.nm = nm;
+    buffers.n = n;
+    buffers.m = m;
+    buffers.matrix = [device newBufferWithLength:matrix_size
+                                         options:MTLResourceStorageModeShared];
+    buffers.eigenvalues =
+        [device newBufferWithLength:eigenvalue_size
+                            options:MTLResourceStorageModeShared];
+    buffers.workspace = [device newBufferWithLength:vector_size
+                                            options:MTLResourceStorageModeShared];
+    buffers.parameters = [device newBufferWithLength:sizeof(params)
+                                             options:MTLResourceStorageModeShared];
+    buffers.converged =
+        [device newBufferWithLength:sizeof(int) * static_cast<size_t>(L)
+                            options:MTLResourceStorageModeShared];
+  }
+  id<MTLBuffer> matrix = buffers.matrix;
+  id<MTLBuffer> eigenvalues = buffers.eigenvalues;
+  id<MTLBuffer> vectors = buffers.workspace;
+  id<MTLBuffer> parameters = buffers.parameters;
+  id<MTLBuffer> converged_buffer = buffers.converged;
   if (matrix == nil || eigenvalues == nil || vectors == nil ||
       parameters == nil || converged_buffer == nil) {
+    buffers = {};  // force reallocation by the next call
     set_status(EIGENG_ERROR_ALLOCATION);
     std::fprintf(stderr, "EigenG Metal error: could not allocate GPU buffers\n");
     return;
   }
+  // Sweeps and tolerance are read from the environment on every call.
+  std::memcpy([parameters contents], &params, sizeof(params));
+  std::memcpy([matrix contents], a, matrix_size);
 
   id<MTLCommandBuffer> command = [command_queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];

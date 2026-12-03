@@ -506,7 +506,11 @@ Makefile:
   `make TARGET=METAL test-async` and concurrent pooling with
   `make TARGET=METAL test-async-pool`.
   The staged runtime reuses exact-shape (L, nm, N) bundles, avoiding repeated
-  Metal allocations for iterative solves.
+  Metal allocations for iterative solves. Real and complex Jacobi each keep
+  the buffers of their last (L, nm, N, m) shape; complex Jacobi used to
+  allocate them on every call (about 0.2 ms at N=8/L=4096 and N=16/L=1024).
+  Host copies into and out of these shared buffers are about 3% of a call
+  or less, so the caller's arrays are not wrapped in place.
   Production staged kernels are isolated in eigen_GPU_batch_staged.metal.
   The serial comparison kernels used by the probes are built into a separate
   eigen_GPU_batch_metal_probes.metallib, which is not installed. It is loaded
