@@ -14,11 +14,15 @@ struct eigen_params {
 constant uint METAL_THREADS = 32;
 constant uint METAL_MAX_N = 512;
 
+// Cyclic Jacobi. Only the upper triangle of each matrix is referenced.
+// converged_[batch] is set to 1 if the off-diagonal test passed within
+// max_sweeps sweeps, else 0.
 kernel void eigen_GPU_batch_FP_metal(
     device float *a_ [[buffer(0)]],
     device float *w_ [[buffer(1)]],
     device float *v_ [[buffer(2)]],
     constant eigen_params &params [[buffer(3)]],
+    device int *converged_ [[buffer(4)]],
     uint group_id [[threadgroup_position_in_grid]],
     uint lane [[thread_position_in_threadgroup]])
 {
@@ -43,7 +47,9 @@ kernel void eigen_GPU_batch_FP_metal(
   }
   threadgroup_barrier(mem_flags::mem_device);
 
-  for (uint sweep = 0; sweep < params.max_sweeps; ++sweep) {
+  bool converged = false;
+  // The test runs before each sweep and once more after the last one.
+  for (uint sweep = 0; ; ++sweep) {
     float local_max = 0.0f;
     float local_diagonal_norm = 0.0f;
     for (uint index = lane; index < n; index += METAL_THREADS) {
@@ -81,7 +87,11 @@ kernel void eigen_GPU_batch_FP_metal(
     const float maximum = maximum_off_diagonal;
     // Every lane must read reduction[0] before the next sweep rewrites it.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (maximum <= params.tolerance * scale) break;
+    if (maximum <= params.tolerance * scale) {
+      converged = true;
+      break;
+    }
+    if (sweep == params.max_sweeps) break;
     const float diagonal_mean = scale / float(n);
 
     for (uint q = 1; q < n; ++q) {
@@ -103,20 +113,21 @@ kernel void eigen_GPU_batch_FP_metal(
             a[p + size_t(p) * nm] = c * c * app - 2.0f * s * c * apq + s * s * aqq;
             a[q + size_t(q) * nm] = s * s * app + 2.0f * s * c * apq + c * c * aqq;
             a[p + size_t(q) * nm] = 0.0f;
-            a[q + size_t(p) * nm] = 0.0f;
           }
           threadgroup_barrier(mem_flags::mem_device);
 
           for (uint k = lane; k < n; k += METAL_THREADS) {
             if (k != p && k != q) {
-              const float akp = a[k + size_t(p) * nm];
-              const float akq = a[k + size_t(q) * nm];
-              const float new_kp = c * akp - s * akq;
-              const float new_kq = s * akp + c * akq;
-              a[k + size_t(p) * nm] = new_kp;
-              a[k + size_t(q) * nm] = new_kq;
-              a[p + size_t(k) * nm] = new_kp;
-              a[q + size_t(k) * nm] = new_kq;
+              // a(k,p) and a(k,q) are read from and written to the upper
+              // triangle.
+              device float *kp = k < p ? &a[k + size_t(p) * nm]
+                                       : &a[p + size_t(k) * nm];
+              device float *kq = k < q ? &a[k + size_t(q) * nm]
+                                       : &a[q + size_t(k) * nm];
+              const float akp = *kp;
+              const float akq = *kq;
+              *kp = c * akp - s * akq;
+              *kq = s * akp + c * akq;
             }
 
             const float vkp = v[k + size_t(p) * n];
@@ -131,6 +142,7 @@ kernel void eigen_GPU_batch_FP_metal(
   }
 
   if (lane == 0) {
+    converged_[group_id] = converged ? 1 : 0;
     for (uint i = 0; i < n; ++i) {
       order[i] = int(i);
     }

@@ -6,6 +6,7 @@ OBJCXXFLAGS=$(CXXFLAGS) -fobjc-arc
 LDFLAGS=-framework Metal -framework Foundation -framework Accelerate
 
 METALLIB=eigen_GPU_batch_metal.metallib
+PROBELIB=eigen_GPU_batch_metal_probes.metallib
 LIB=libeigenGbatch-metal.a
 PREFIX?=/usr/local
 LIBDIR?=$(PREFIX)/lib
@@ -45,26 +46,25 @@ eigen_GPU_batch_ql_probe.air: eigen_GPU_batch_ql_probe.metal
 eigen_GPU_batch_backtransform_probe.air: eigen_GPU_batch_backtransform_probe.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
-$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_complex.air eigen_GPU_batch_complex_staged.air eigen_GPU_batch_complex_probe.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
-	$(XCRUN) metallib eigen_GPU_batch_metal.air \
-		eigen_GPU_batch_staged.air \
-		eigen_GPU_batch_complex.air \
-		eigen_GPU_batch_complex_staged.air \
-		eigen_GPU_batch_complex_probe.air \
-		eigen_GPU_batch_householder_probe.air \
-		eigen_GPU_batch_ql_probe.air \
-		eigen_GPU_batch_backtransform_probe.air -o $@
+# Production kernels only; this is the library that is installed.
+$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_complex.air eigen_GPU_batch_complex_staged.air
+	$(XCRUN) metallib $^ -o $@
+
+# Serial comparison kernels for the probe programs, loaded on first probe
+# call from beside $(METALLIB) (or EIGENG_METAL_PROBE_LIB).
+$(PROBELIB): eigen_GPU_batch_complex_probe.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
+	$(XCRUN) metallib $^ -o $@
 
 probe: eigen_householder_probe
 	./eigen_householder_probe
 
-eigen_householder_probe: eigen_householder_probe.o $(LIB) $(METALLIB)
+eigen_householder_probe: eigen_householder_probe.o $(LIB) $(METALLIB) $(PROBELIB)
 	$(CXX) -o $@ eigen_householder_probe.o -L. -leigenGbatch-metal $(LDFLAGS)
 
 eigen_householder_probe.o: eigen_householder_probe.cpp eigen_GPU_batch.h
 	$(CXX) $(CXXFLAGS) -DEIGENG_METAL_PROBES -c -o $@ $<
 
-complex_reflector_probe: complex_reflector_probe.o $(LIB) $(METALLIB)
+complex_reflector_probe: complex_reflector_probe.o $(LIB) $(METALLIB) $(PROBELIB)
 	$(CXX) -o $@ complex_reflector_probe.o -L. -leigenGbatch-metal $(LDFLAGS)
 
 complex_reflector_probe.o: complex_reflector_probe.cpp eigen_GPU_batch.h
@@ -160,7 +160,7 @@ clean:
 		eigen_GPU_batch_complex.air eigen_GPU_batch_complex_probe.air \
 		eigen_GPU_batch_complex_staged.air \
 		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
-		$(METALLIB) $(LIB)
+		$(METALLIB) $(PROBELIB) $(LIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
 	bench-crossover bench-warm bench-complex stress test-complex test-complex-staged \

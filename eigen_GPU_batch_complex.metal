@@ -27,6 +27,7 @@ kernel void eigen_GPU_batch_CP_metal(
     device float *w_ [[buffer(1)]],
     device float2 *v_ [[buffer(2)]],
     constant eigen_complex_params &params [[buffer(3)]],
+    device int *converged_ [[buffer(4)]],
     uint group_id [[threadgroup_position_in_grid]],
     uint lane [[thread_position_in_threadgroup]])
 {
@@ -46,7 +47,9 @@ kernel void eigen_GPU_batch_CP_metal(
   }
   threadgroup_barrier(mem_flags::mem_device);
 
-  for (uint sweep = 0; sweep < params.max_sweeps; ++sweep) {
+  bool converged = false;
+  // The test runs before each sweep and once more after the last one.
+  for (uint sweep = 0; ; ++sweep) {
     float local_max = 0.0f;
     float local_diagonal = 0.0f;
     for (uint i = lane; i < n; i += THREADS) {
@@ -79,7 +82,11 @@ kernel void eigen_GPU_batch_CP_metal(
     const float maximum_off_diagonal = maximum;
     // Every lane must read the reductions before the next sweep rewrites them.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (maximum_off_diagonal <= params.tolerance * scale) break;
+    if (maximum_off_diagonal <= params.tolerance * scale) {
+      converged = true;
+      break;
+    }
+    if (sweep == params.max_sweeps) break;
     const float diagonal_mean = scale / float(n);
 
     for (uint q = 1; q < n; ++q) {
@@ -143,6 +150,7 @@ kernel void eigen_GPU_batch_CP_metal(
   }
 
   if (lane == 0) {
+    converged_[group_id] = converged ? 1 : 0;
     for (uint i = 0; i < n; ++i) order[i] = int(i);
     for (uint i = 0; i < n; ++i) {
       uint best = i;

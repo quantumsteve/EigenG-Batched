@@ -322,8 +322,10 @@ Makefile:
   staged Metal is selected for N<=32 with L>=64, 33<=N<=64 with L>=32, and
   65<=N<=128 with L>=8. Small batches use Metal Jacobi below N=128 and
   Accelerate at N>=128. The implementation supports N <= 512 and computes all
-  eigenvalues/eigenvectors in ascending eigenvalue order. The matrix must be
-  symmetric. EIGENG_METAL_LIB selects a custom compiled metallib path.
+  eigenvalues/eigenvectors in ascending eigenvalue order. Only the upper
+  triangle of a real matrix is referenced, on every route; the strictly lower
+  triangle is never read. EIGENG_METAL_LIB selects a custom compiled metallib
+  path.
   Complex Hermitian matrices use the same column-major `nm` layout; only the
   upper triangle is read, diagonal imaginary parts are ignored, and returned
   eigenvalues are real float. The complex path currently uses cyclic Jacobi
@@ -372,7 +374,20 @@ Makefile:
   `eigen_GPU_batch_wait` returns. A NULL async result means submission was
   unavailable, for example because all four staged buffer bundles were busy.
   The async result buffers and eigenvectors are written by wait; they must not
-  be read before wait completes.
+  be read before wait completes. A synchronous call never fails for lack of
+  a free bundle: it uses a temporary one instead.
+
+  Status codes (eigen_GPU_batch.h). The *_staged functions and
+  eigen_GPU_batch_wait return one of
+    EIGENG_SUCCESS (0), EIGENG_ERROR_INIT (1), EIGENG_ERROR_ARGUMENT (2),
+    EIGENG_ERROR_ALLOCATION (3), EIGENG_ERROR_GPU (4),
+    EIGENG_ERROR_CONVERGENCE (5), EIGENG_ERROR_BUSY (6, async only).
+  eigen_GPU_batch_last_status(&index) returns the status of the most recent
+  call on the calling thread, including the void eigen_GPU_batch_FP/_CP and a
+  NULL result from eigen_GPU_batch_FP_staged_async. For
+  EIGENG_ERROR_CONVERGENCE, index is the batch position of the first matrix
+  that did not converge (Jacobi sweep limit, QL iteration limit, or ssyev
+  info > 0); otherwise it is -1. After an error, a and w are unspecified.
 
   Metal limitations:
     * real float and complex Hermitian float only
@@ -430,7 +445,10 @@ Makefile:
   The staged runtime reuses exact-shape (L, nm, N) bundles, avoiding repeated
   Metal allocations for iterative solves.
   Production staged kernels are isolated in eigen_GPU_batch_staged.metal.
-  Serial/parallel comparison symbols are compiled only for the probe test.
+  The serial comparison kernels used by the probes are built into a separate
+  eigen_GPU_batch_metal_probes.metallib, which is not installed. It is loaded
+  on the first probe call from the directory of the production metallib, or
+  from EIGENG_METAL_PROBE_LIB.
   The Jacobi runtime uses the same exact-shape reuse strategy. Run
   `make TARGET=METAL bench-warm` to compare cold and warm repeated solves.
 

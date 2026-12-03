@@ -1126,13 +1126,14 @@ static int run_regression_test()
   {
     complex value[4] = {};
     float w[4] = {};
+    constexpr int bad = EIGENG_ERROR_ARGUMENT;
     const bool ok =
-        eigen_GPU_batch_CP_staged(0, 2, 2, 2, value, w) != 0 &&
-        eigen_GPU_batch_CP_staged(1, 1, 2, 2, value, w) != 0 &&
-        eigen_GPU_batch_CP_staged(1, 2, 2, 3, value, w) != 0 &&
-        eigen_GPU_batch_CP_staged(1, 600, 513, 513, value, w) != 0 &&
-        eigen_GPU_batch_CP_staged(1, 2, 2, 2, nullptr, w) != 0 &&
-        eigen_GPU_batch_CP_staged(1, 2, 2, 2, value, nullptr) != 0;
+        eigen_GPU_batch_CP_staged(0, 2, 2, 2, value, w) == bad &&
+        eigen_GPU_batch_CP_staged(1, 1, 2, 2, value, w) == bad &&
+        eigen_GPU_batch_CP_staged(1, 2, 2, 3, value, w) == bad &&
+        eigen_GPU_batch_CP_staged(1, 600, 513, 513, value, w) == bad &&
+        eigen_GPU_batch_CP_staged(1, 2, 2, 2, nullptr, w) == bad &&
+        eigen_GPU_batch_CP_staged(1, 2, 2, 2, value, nullptr) == bad;
     failures += report("complex staged rejects invalid arguments", ok);
   }
 
@@ -1150,13 +1151,20 @@ static int run_regression_test()
                        nullptr);
     const bool one_sweep_inaccurate =
         !check_real_batch(input, a, w, batch, nm, n, n, false);
+    int failed_matrix = -2;
+    const bool one_sweep_reported =
+        eigen_GPU_batch_last_status(&failed_matrix) ==
+            EIGENG_ERROR_CONVERGENCE && failed_matrix == 0;
     unsetenv("EIGENG_METAL_REAL_SWEEPS");
     a = input;
     eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
                        nullptr);
+    const bool default_reported =
+        eigen_GPU_batch_last_status(&failed_matrix) == EIGENG_SUCCESS &&
+        failed_matrix == -1;
     failures += report(
-        "Jacobi parameters refreshed per call",
-        one_sweep_inaccurate &&
+        "Jacobi parameters refreshed per call, convergence status",
+        one_sweep_inaccurate && one_sweep_reported && default_reported &&
             check_real_batch(input, a, w, batch, nm, n, n));
   }
 
@@ -1255,6 +1263,125 @@ static int run_regression_test()
     std::snprintf(name, sizeof(name),
                   "complex staged N=%d deterministic over 10 repeats", n);
     failures += report(name, ok);
+  }
+
+  // Every real route must reference only the upper triangle; real Jacobi
+  // used to read the lower one. NaN in the lower triangle must not leak.
+  {
+    struct route { const char *name; int n; int batch; };
+    const route routes[] = {{"Jacobi", 16, 2}, {"Jacobi", 64, 2},
+                            {"staged", 2, 64}, {"staged", 32, 64},
+                            {"staged", 128, 8}, {"Accelerate", 128, 2}};
+    for (const route &test : routes) {
+      const int n = test.n, nm = n + 1, batch = test.batch;
+      const std::vector<float> original =
+          random_symmetric(generator, batch, nm, n, 1.0f);
+      std::vector<float> a = original;
+      for (int id = 0; id < batch; ++id)
+        for (int col = 0; col < n; ++col)
+          for (int row = col + 1; row < nm; ++row)
+            a[static_cast<size_t>(id) * nm * n + row +
+              static_cast<size_t>(col) * nm] = NAN;
+      std::vector<float> w(static_cast<size_t>(batch) * n);
+      eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
+                         nullptr);
+      std::vector<float> reference = original;
+      for (int id = 0; id < batch; ++id)  // padding rows are not part of A
+        for (int col = 0; col < n; ++col)
+          for (int row = n; row < nm; ++row) {
+            reference[static_cast<size_t>(id) * nm * n + row +
+                      static_cast<size_t>(col) * nm] = 0.0f;
+            a[static_cast<size_t>(id) * nm * n + row +
+              static_cast<size_t>(col) * nm] = 0.0f;
+          }
+      char name[96];
+      std::snprintf(name, sizeof(name),
+                    "real %s N=%d L=%d ignores NaN lower triangle",
+                    test.name, n, batch);
+      failures += report(
+          name, eigen_GPU_batch_last_status(nullptr) == EIGENG_SUCCESS &&
+                    check_real_batch(reference, a, w, batch, nm, n, n));
+    }
+  }
+
+  // Status codes are distinct per cause and reported per thread.
+  {
+    float value[4] = {1, 0, 0, 1};
+    float w[2] = {};
+    bool ok = true;
+    eigen_GPU_batch_FP(1, 1, 2, 2, value, w, &workspace_flag, nullptr);
+    ok = ok && eigen_GPU_batch_last_status(nullptr) == EIGENG_ERROR_ARGUMENT;
+    eigen_GPU_batch_FP(1, 2, 2, 2, value, w, &workspace_flag, nullptr);
+    ok = ok && eigen_GPU_batch_last_status(nullptr) == EIGENG_SUCCESS;
+    ok = ok && eigen_GPU_batch_FP_staged(1, 2, 1, 1, value, w) ==
+                   EIGENG_ERROR_ARGUMENT;
+    ok = ok && eigen_GPU_batch_FP_staged_async(0, 2, 2, 2, value, w) ==
+                   nullptr &&
+         eigen_GPU_batch_last_status(nullptr) == EIGENG_ERROR_ARGUMENT;
+    ok = ok && eigen_GPU_batch_wait(nullptr) == EIGENG_ERROR_ARGUMENT;
+    // Another thread's status is independent of this one's.
+    int other = -1;
+    std::thread([&] {
+      eigen_GPU_batch_FP(1, 2, 2, 2, value, w, &workspace_flag, nullptr);
+      other = eigen_GPU_batch_last_status(nullptr);
+    }).join();
+    ok = ok && other == EIGENG_SUCCESS &&
+         eigen_GPU_batch_last_status(nullptr) == EIGENG_ERROR_ARGUMENT;
+    failures += report("status codes for invalid arguments", ok);
+  }
+  {
+    // Complex Jacobi with one sweep reports which matrix did not converge.
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    const int n = 16, nm = 16, batch = 3;
+    std::vector<complex> a(static_cast<size_t>(batch) * nm * n, {0, 0});
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        for (int row = 0; row < col; ++row)
+          a[offset + row + static_cast<size_t>(col) * nm] =
+              {id == 0 ? 0.0f : distribution(generator),
+               id == 0 ? 0.0f : distribution(generator)};
+        a[offset + col + static_cast<size_t>(col) * nm] =
+            {static_cast<float>(col), 0.0f};
+      }
+    }
+    std::vector<float> w(static_cast<size_t>(batch) * n);
+    complex complex_flag = {0, 0};
+    setenv("EIGENG_METAL_COMPLEX_SWEEPS", "1", 1);
+    eigen_GPU_batch_CP(batch, nm, n, n, a.data(), w.data(), &complex_flag,
+                       nullptr);
+    unsetenv("EIGENG_METAL_COMPLEX_SWEEPS");
+    int failed_matrix = -2;
+    // Matrix 0 is diagonal and converges at once; matrix 1 cannot in one
+    // sweep.
+    const int status = eigen_GPU_batch_last_status(&failed_matrix);
+    failures += report("complex Jacobi convergence status names matrix 1",
+                       status == EIGENG_ERROR_CONVERGENCE &&
+                           failed_matrix == 1);
+  }
+  {
+    // Asynchronous submission with the pool held reports BUSY.
+    const int n = 48, nm = 48, batch = 32, held = 4;
+    std::vector<std::vector<float>> a(held + 1), w(held + 1);
+    std::vector<gpuJob_t> jobs(held, nullptr);
+    bool ok = true;
+    for (int job = 0; job <= held; ++job) {
+      a[job] = random_symmetric(generator, batch, nm, n, 1.0f);
+      w[job].resize(static_cast<size_t>(batch) * n);
+    }
+    for (int job = 0; job < held; ++job) {
+      jobs[job] = eigen_GPU_batch_FP_staged_async(
+          batch, nm, n, n, a[job].data(), w[job].data());
+      ok = ok && jobs[job] != nullptr;
+    }
+    ok = ok && eigen_GPU_batch_FP_staged_async(
+                   batch, nm, n, n, a[held].data(), w[held].data()) ==
+                   nullptr &&
+         eigen_GPU_batch_last_status(nullptr) == EIGENG_ERROR_BUSY;
+    for (gpuJob_t job : jobs)
+      if (job != nullptr)
+        ok = eigen_GPU_batch_wait(job) == EIGENG_SUCCESS && ok;
+    failures += report("async submission reports busy pool", ok);
   }
 
   std::printf("%d regression failure(s)\n", failures);

@@ -55,6 +55,29 @@ void
 eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m, gpuFloatComplex * a, float * w, gpuFloatComplex *wk, const gpuStream_t stream);
 
 #if defined(__METAL__)
+/*
+ * Status codes of the Metal backend. The *_staged and wait functions return
+ * one; eigen_GPU_batch_last_status reports the most recent one on the
+ * calling thread, including for the void FP/CP entry points.
+ */
+#define EIGENG_SUCCESS            0
+#define EIGENG_ERROR_INIT         1 /* no Metal device, metallib or kernel */
+#define EIGENG_ERROR_ARGUMENT     2 /* invalid L, nm, n, m or null pointer */
+#define EIGENG_ERROR_ALLOCATION   3 /* a Metal buffer could not be allocated */
+#define EIGENG_ERROR_GPU          4 /* the Metal command buffer failed */
+#define EIGENG_ERROR_CONVERGENCE  5 /* an eigensolver iteration limit was hit */
+#define EIGENG_ERROR_BUSY         6 /* async: all staged buffer sets in use */
+
+/*
+ * Status of the most recent eigen_GPU_batch_FP, _CP, _FP_staged,
+ * _CP_staged, _FP_staged_async or _wait call made on the calling thread.
+ * For EIGENG_ERROR_CONVERGENCE, *matrix_index (if matrix_index is not NULL)
+ * is set to the batch index of the first matrix that failed, otherwise -1.
+ * After an error the contents of a and w are unspecified.
+ */
+int
+eigen_GPU_batch_last_status(int *matrix_index);
+
 int
 eigen_GPU_batch_FP_staged(const int L, const int nm, const int n,
                           const int m, float * a, float * w);
@@ -78,10 +101,6 @@ int
 eigen_GPU_batch_complex_reflector_probe(
     const int nm, const int n, gpuFloatComplex *a, float *d, float *e,
     gpuFloatComplex *reflectors, float *betas);
-
-int
-eigen_GPU_batch_CP_staged(const int L, const int nm, const int n,
-                          const int m, gpuFloatComplex *a, float *w);
 
 int
 eigen_GPU_batch_householder_probe(const int nm, const int n, float * a,

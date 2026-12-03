@@ -154,19 +154,55 @@ struct jacobi_buffer_bundle {
   id<MTLBuffer> eigenvalues;
   id<MTLBuffer> workspace;
   id<MTLBuffer> parameters;
+  id<MTLBuffer> converged;
 };
 
 static jacobi_buffer_bundle jacobi_buffers;
 static std::mutex jacobi_mutex;
 
+thread_local int last_status = EIGENG_SUCCESS;
+thread_local int last_matrix = -1;
+
+// Records the outcome of a public call on the calling thread and returns it.
+int set_status(const int status, const int matrix = -1)
+{
+  last_status = status;
+  last_matrix = status == EIGENG_ERROR_CONVERGENCE ? matrix : -1;
+  return status;
+}
+
+NSError *make_error(const NSInteger code, NSString *message)
+{
+  return [NSError errorWithDomain:@"EigenGMetal"
+                             code:code
+                         userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+id<MTLComputePipelineState>
+make_pipeline(id<MTLLibrary> library, NSString *name,
+              NSError *__strong *error_slot)
+{
+  id<MTLFunction> function = [library newFunctionWithName:name];
+  if (function == nil) {
+    *error_slot = make_error(
+        2, [NSString stringWithFormat:@"Metal kernel %@ was not found", name]);
+    return nil;
+  }
+  NSError *error = nil;
+  id<MTLComputePipelineState> state =
+      [device newComputePipelineStateWithFunction:function error:&error];
+  if (state == nil) *error_slot = error;
+  return state;
+}
+
+// Directory of the production metallib, used to find the probe metallib.
+static NSString *library_directory;
+
 void initialize_metal()
 {
   device = MTLCreateSystemDefaultDevice();
   if (device == nil) {
-    metal_error = [NSError errorWithDomain:@"EigenGMetal"
-                                       code:1
-                                   userInfo:@{NSLocalizedDescriptionKey:
-                                       @"No Metal device is available"}];
+    metal_error = make_error(1, @"No Metal device is available");
     return;
   }
 
@@ -181,129 +217,48 @@ void initialize_metal()
       library_path = @"eigen_GPU_batch_metal.metallib";
     }
   }
+  library_directory = [library_path stringByDeletingLastPathComponent];
 
   NSURL *library_url = [NSURL fileURLWithPath:library_path];
   NSError *error = nil;
   id<MTLLibrary> library = [device newLibraryWithURL:library_url
                                                 error:&error];
-  metal_error = error;
-  if (library == nil) return;
-
-  id<MTLFunction> function =
-      [library newFunctionWithName:@"eigen_GPU_batch_FP_metal"];
-  if (function == nil) {
-    metal_error = [NSError errorWithDomain:@"EigenGMetal"
-                                       code:2
-                                   userInfo:@{NSLocalizedDescriptionKey:
-                                       @"Metal kernel was not found"}];
+  if (library == nil) {
+    metal_error = error;
     return;
   }
 
-  error = nil;
-  pipeline = [device newComputePipelineStateWithFunction:function
-                                                    error:&error];
-  metal_error = error;
-  if (pipeline == nil) return;
-  id<MTLFunction> complex_function =
-      [library newFunctionWithName:@"eigen_GPU_batch_CP_metal"];
-  if (complex_function == nil) return;
-  error = nil;
-  complex_pipeline =
-      [device newComputePipelineStateWithFunction:complex_function error:&error];
-  metal_error = error;
-  if (complex_pipeline == nil) return;
-  id<MTLFunction> complex_reflector_function =
-      [library newFunctionWithName:@"eigen_complex_reflector_probe"];
-  if (complex_reflector_function == nil) return;
-  error = nil;
-  complex_reflector_probe_pipeline = [device
-      newComputePipelineStateWithFunction:complex_reflector_function
-                                    error:&error];
-  metal_error = error;
-  if (complex_reflector_probe_pipeline == nil) return;
-  for (auto [name,target] : {
-      std::pair{@"eigen_complex_householder_staged",&complex_householder_pipeline},
-      std::pair{@"eigen_complex_prepare_staged",&complex_prepare_pipeline},
-      std::pair{@"eigen_complex_backtransform_staged",&complex_backtransform_pipeline}}) {
-    id<MTLFunction> function=[library newFunctionWithName:name];
-    if(function==nil)return;
-    error=nil;
-    *target=[device newComputePipelineStateWithFunction:function error:&error];
-    metal_error=error;
-    if(*target==nil)return;
+  // Production kernels only; the probe kernels are loaded on first use from
+  // a separate metallib (see initialize_probes).
+  for (auto [name, target] : {
+      std::pair{@"eigen_GPU_batch_FP_metal", &pipeline},
+      std::pair{@"eigen_GPU_batch_CP_metal", &complex_pipeline},
+      std::pair{@"eigen_householder_staged", &householder_parallel_pipeline},
+      std::pair{@"eigen_ql_staged", &ql_parallel_pipeline},
+      std::pair{@"eigen_backtransform_staged",
+                &backtransform_parallel_pipeline},
+      std::pair{@"eigen_complex_householder_staged",
+                &complex_householder_pipeline},
+      std::pair{@"eigen_complex_prepare_staged", &complex_prepare_pipeline},
+      std::pair{@"eigen_complex_backtransform_staged",
+                &complex_backtransform_pipeline}}) {
+    *target = make_pipeline(library, name, &metal_error);
+    if (*target == nil) return;
   }
-  id<MTLFunction> probe_function =
-      [library newFunctionWithName:@"eigen_householder_probe"];
-  if (probe_function == nil) return;
-  error = nil;
-  householder_probe_pipeline =
-      [device newComputePipelineStateWithFunction:probe_function error:&error];
-  metal_error = error;
-  if (householder_probe_pipeline == nil) return;
-  id<MTLFunction> householder_parallel_function =
-      [library newFunctionWithName:@"eigen_householder_staged"];
-  if (householder_parallel_function == nil) return;
-  error = nil;
-  householder_parallel_pipeline =
-      [device newComputePipelineStateWithFunction:householder_parallel_function
-                                              error:&error];
-  metal_error = error;
-  if (householder_parallel_pipeline == nil) return;
-  id<MTLFunction> ql_function =
-      [library newFunctionWithName:@"eigen_ql_probe"];
-  if (ql_function == nil) return;
-  error = nil;
-  ql_probe_pipeline =
-      [device newComputePipelineStateWithFunction:ql_function error:&error];
-  metal_error = error;
-  if (ql_probe_pipeline == nil) return;
-  id<MTLFunction> ql_parallel_function =
-      [library newFunctionWithName:@"eigen_ql_staged"];
-  if (ql_parallel_function == nil) return;
-  error = nil;
-  ql_parallel_pipeline =
-      [device newComputePipelineStateWithFunction:ql_parallel_function
-                                              error:&error];
-  metal_error = error;
-  if (ql_parallel_pipeline == nil) return;
-  id<MTLFunction> backtransform_function =
-      [library newFunctionWithName:@"eigen_backtransform_probe"];
-  if (backtransform_function == nil) return;
-  error = nil;
-  backtransform_probe_pipeline =
-      [device newComputePipelineStateWithFunction:backtransform_function
-                                              error:&error];
-  metal_error = error;
-  if (backtransform_probe_pipeline == nil) return;
-  id<MTLFunction> backtransform_parallel_function =
-      [library newFunctionWithName:@"eigen_backtransform_staged"];
-  if (backtransform_parallel_function == nil) return;
-  error = nil;
-  backtransform_parallel_pipeline =
-      [device newComputePipelineStateWithFunction:backtransform_parallel_function
-                                              error:&error];
-  metal_error = error;
-  if (backtransform_parallel_pipeline == nil) return;
   command_queue = [device newCommandQueue];
   if (command_queue == nil) {
-    metal_error = [NSError errorWithDomain:@"EigenGMetal"
-                                       code:3
-                                   userInfo:@{NSLocalizedDescriptionKey:
-                                       @"Could not create a Metal command queue"}];
+    metal_error = make_error(3, @"Could not create a Metal command queue");
   }
 }
 
 bool report_metal_error()
 {
   if (pipeline != nil && complex_pipeline != nil &&
-      complex_reflector_probe_pipeline != nil &&
       complex_householder_pipeline != nil &&
       complex_prepare_pipeline != nil &&
       complex_backtransform_pipeline != nil &&
-      householder_probe_pipeline != nil &&
       householder_parallel_pipeline != nil &&
-      ql_probe_pipeline != nil && ql_parallel_pipeline != nil &&
-      backtransform_probe_pipeline != nil &&
+      ql_parallel_pipeline != nil &&
       backtransform_parallel_pipeline != nil &&
       command_queue != nil) return false;
   const char *message = metal_error == nil
@@ -313,12 +268,60 @@ bool report_metal_error()
   return true;
 }
 
+static std::once_flag probe_init_flag;
+static NSError *probe_error;
+
+// The probe kernels live in eigen_GPU_batch_metal_probes.metallib, next to
+// the production metallib unless EIGENG_METAL_PROBE_LIB names it.
+void initialize_probes()
+{
+  NSString *path = [[[NSProcessInfo processInfo] environment]
+      objectForKey:@"EIGENG_METAL_PROBE_LIB"];
+  if (path == nil) {
+    path = [library_directory
+        stringByAppendingPathComponent:@"eigen_GPU_batch_metal_probes.metallib"];
+  }
+  NSError *error = nil;
+  id<MTLLibrary> library =
+      [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+  if (library == nil) {
+    probe_error = error;
+    return;
+  }
+  for (auto [name, target] : {
+      std::pair{@"eigen_complex_reflector_probe",
+                &complex_reflector_probe_pipeline},
+      std::pair{@"eigen_householder_probe", &householder_probe_pipeline},
+      std::pair{@"eigen_ql_probe", &ql_probe_pipeline},
+      std::pair{@"eigen_backtransform_probe",
+                &backtransform_probe_pipeline}}) {
+    *target = make_pipeline(library, name, &probe_error);
+    if (*target == nil) return;
+  }
+}
+
+// Initializes the production kernels and the probe kernels; reports an
+// error and returns true if either is unavailable.
+bool report_probe_error()
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return true;
+  std::call_once(probe_init_flag, initialize_probes);
+  if (complex_reflector_probe_pipeline != nil &&
+      householder_probe_pipeline != nil && ql_probe_pipeline != nil &&
+      backtransform_probe_pipeline != nil) return false;
+  const char *message = probe_error == nil
+      ? "Metal probe initialization failed"
+      : [[probe_error localizedDescription] UTF8String];
+  std::fprintf(stderr, "EigenG Metal probe error: %s\n", message);
+  return true;
+}
+
 extern "C" int
 eigen_GPU_batch_householder_probe(const int nm, const int n, float *a,
                                   float *d, float *e)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return 1;
+  if (report_probe_error()) return 1;
   struct {
     uint32_t nm;
     uint32_t n;
@@ -367,8 +370,7 @@ eigen_GPU_batch_complex_reflector_probe(
     const int nm, const int n, gpuFloatComplex *a, float *d, float *e,
     gpuFloatComplex *reflectors, float *betas)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return 1;
+  if (report_probe_error()) return 1;
   struct { uint32_t nm; uint32_t n; } params = {
       static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
   id<MTLBuffer> matrix = [device
@@ -426,8 +428,7 @@ extern "C" int
 eigen_GPU_batch_householder_parallel_probe(const int nm, const int n,
                                            float *a, float *d, float *e)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return 1;
+  if (report_probe_error()) return 1;
   struct {
     uint32_t nm;
     uint32_t n;
@@ -469,8 +470,7 @@ eigen_GPU_batch_householder_parallel_probe(const int nm, const int n,
 extern "C" int
 eigen_GPU_batch_ql_probe(const int n, float *d, float *e, float *z)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return 1;
+  if (report_probe_error()) return 1;
   struct {
     uint32_t n;
     uint32_t max_iterations;
@@ -524,8 +524,7 @@ eigen_GPU_batch_ql_probe(const int n, float *d, float *e, float *z)
 extern "C" int
 eigen_GPU_batch_ql_parallel_probe(const int n, float *d, float *e, float *z)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return 1;
+  if (report_probe_error()) return 1;
   struct {
     uint32_t n;
     uint32_t max_iterations;
@@ -586,8 +585,7 @@ extern "C" int
 eigen_GPU_batch_backtransform_probe(const int nm, const int n,
                                     const float *reflectors, float *z)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return 1;
+  if (report_probe_error()) return 1;
   struct {
     uint32_t nm;
     uint32_t n;
@@ -628,8 +626,7 @@ eigen_GPU_batch_backtransform_parallel_probe(const int nm, const int n,
                                              const float *reflectors,
                                              float *z)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return 1;
+  if (report_probe_error()) return 1;
   struct {
     uint32_t nm;
     uint32_t n;
@@ -672,10 +669,16 @@ submit_staged_job(const int L, const int nm, const int n,
                   const int m, float *a, float *w, const bool profile,
                   const bool allow_transient)
 {
-  std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return nullptr;
   if (L < 1 || nm < n || n < 2 || m < 1 || m > n || a == nullptr ||
-      w == nullptr || n > 512) return nullptr;
+      w == nullptr || n > 512) {
+    set_status(EIGENG_ERROR_ARGUMENT);
+    return nullptr;
+  }
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) {
+    set_status(EIGENG_ERROR_INIT);
+    return nullptr;
+  }
 
   struct {
     uint32_t nm;
@@ -695,7 +698,10 @@ submit_staged_job(const int L, const int nm, const int n,
   if (job->buffers == nullptr) {
     // Pool exhausted. Asynchronous callers get null (documented); a
     // synchronous call uses a temporary bundle instead of failing.
-    if (!allow_transient) return nullptr;
+    if (!allow_transient) {
+      set_status(EIGENG_ERROR_BUSY);
+      return nullptr;
+    }
     job->transient = std::make_unique<staged_buffer_bundle>();
     job->transient->in_use = true;
     job->transient->L = L;
@@ -744,6 +750,7 @@ submit_staged_job(const int L, const int nm, const int n,
       ql_parameters == nil) {
     buffers->matrix = nil;  // force reallocation by the next user
     release_job_buffers(job.get());
+    set_status(EIGENG_ERROR_ALLOCATION);
     return nullptr;
   }
   std::copy(a, a + matrix_count,
@@ -825,6 +832,7 @@ submit_staged_job(const int L, const int nm, const int n,
             std::chrono::steady_clock::now() -
             backtransform_start).count());
     job->command = backtransform_command;
+    set_status(EIGENG_SUCCESS);
     return job.release();
   }
 
@@ -834,18 +842,19 @@ submit_staged_job(const int L, const int nm, const int n,
   encode_backtransform(command);
   [command commit];
   job->command = command;
+  set_status(EIGENG_SUCCESS);
   return job.release();
 }
 
 extern "C" int
 eigen_GPU_batch_wait(gpuJob_t opaque_job)
 {
-  if (opaque_job == nullptr) return 1;
+  if (opaque_job == nullptr) return set_status(EIGENG_ERROR_ARGUMENT);
   std::unique_ptr<staged_job> job(static_cast<staged_job *>(opaque_job));
   [job->command waitUntilCompleted];
   if ([job->command status] == MTLCommandBufferStatusError) {
     release_job_buffers(job.get());
-    return 4;
+    return set_status(EIGENG_ERROR_GPU);
   }
 
   const int *errors = static_cast<const int *>(
@@ -853,7 +862,7 @@ eigen_GPU_batch_wait(gpuJob_t opaque_job)
   for (int batch = 0; batch < job->L; ++batch) {
     if (errors[batch] != 0) {
       release_job_buffers(job.get());
-      return errors[batch];
+      return set_status(EIGENG_ERROR_CONVERGENCE, batch);
     }
   }
   const float *d =
@@ -873,7 +882,14 @@ eigen_GPU_batch_wait(gpuJob_t opaque_job)
     }
   }
   release_job_buffers(job.get());
-  return 0;
+  return set_status(EIGENG_SUCCESS);
+}
+
+extern "C" int
+eigen_GPU_batch_last_status(int *matrix_index)
+{
+  if (matrix_index != nullptr) *matrix_index = last_matrix;
+  return last_status;
 }
 
 extern "C" gpuJob_t
@@ -891,9 +907,11 @@ eigen_GPU_batch_FP_staged(const int L, const int nm, const int n,
 {
   // A synchronous call uses a temporary buffer bundle rather than failing
   // when asynchronous jobs hold the whole pool.
-  return eigen_GPU_batch_wait(submit_staged_job(
+  staged_job *job = submit_staged_job(
       L, nm, n, m, a, w, std::getenv("EIGENG_METAL_PROFILE") != nullptr,
-      true));
+      true);
+  if (job == nullptr) return last_status;
+  return eigen_GPU_batch_wait(job);
 }
 
 extern "C" void
@@ -906,11 +924,13 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
           sizeof(float) * static_cast<size_t>(L) *
           static_cast<size_t>(n) * (static_cast<size_t>(n) + 3);
     }
+    set_status(EIGENG_SUCCESS);
     return;
   }
 
   if (L < 1 || nm < n || n < 1 || m < 1 || m > n || a == nullptr ||
       w == nullptr || n > 512) {
+    set_status(EIGENG_ERROR_ARGUMENT);
     std::fprintf(stderr, "EigenG Metal error: invalid float batch arguments\n");
     return;
   }
@@ -921,6 +941,7 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
           a[static_cast<size_t>(batch) * nm];
       a[static_cast<size_t>(batch) * nm] = 1.0f;
     }
+    set_status(EIGENG_SUCCESS);
     return;
   }
 
@@ -939,6 +960,7 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
       staged_cutoff = static_cast<int>(parsed);
       automatic_policy = false;
     } else {
+      set_status(EIGENG_ERROR_ARGUMENT);
       std::fprintf(stderr,
                    "EigenG Metal error: invalid EIGENG_METAL_CUTOFF '%s'\n",
                    cutoff_text);
@@ -953,6 +975,7 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
           std::min(parsed, static_cast<long>(INT32_MAX)));
       automatic_policy = false;
     } else {
+      set_status(EIGENG_ERROR_ARGUMENT);
       std::fprintf(stderr,
                    "EigenG Metal error: invalid EIGENG_METAL_MIN_BATCH '%s'\n",
                    minimum_batch_text);
@@ -988,6 +1011,7 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
     ssyev_(&jobz, &uplo, &order, a, &leading_dimension, w, scratch,
            &workspace_query, &info);
     if (info != 0) {
+      set_status(EIGENG_ERROR_ARGUMENT);
       std::fprintf(stderr, "EigenG Accelerate error: workspace query %d\n",
                    info);
       return;
@@ -1006,17 +1030,24 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
              eigenvalues.data(), lapack_workspace.data(),
              &lapack_workspace_size, &info);
       if (info != 0) {
+        // info > 0: ssyev's QL iteration failed to converge.
+        set_status(info > 0 ? EIGENG_ERROR_CONVERGENCE
+                            : EIGENG_ERROR_ARGUMENT, batch);
         std::fprintf(stderr, "EigenG Accelerate error: solve %d\n", info);
         return;
       }
       std::copy(eigenvalues.begin(), eigenvalues.begin() + m,
                 w + static_cast<size_t>(batch) * m);
     }
+    set_status(EIGENG_SUCCESS);
     return;
   }
 
   std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return;
+  if (report_metal_error()) {
+    set_status(EIGENG_ERROR_INIT);
+    return;
+  }
 
   const size_t matrix_size = sizeof(float) * static_cast<size_t>(L) * nm * n;
   const size_t eigenvalue_size =
@@ -1054,14 +1085,20 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
     jacobi_buffers.parameters =
         [device newBufferWithBytes:&params length:sizeof(params)
                             options:MTLResourceStorageModeShared];
+    jacobi_buffers.converged =
+        [device newBufferWithLength:sizeof(int) * static_cast<size_t>(L)
+                            options:MTLResourceStorageModeShared];
   }
   id<MTLBuffer> matrix_buffer = jacobi_buffers.matrix;
   id<MTLBuffer> eigenvalue_buffer = jacobi_buffers.eigenvalues;
   id<MTLBuffer> vector_buffer = jacobi_buffers.workspace;
   id<MTLBuffer> parameter_buffer = jacobi_buffers.parameters;
+  id<MTLBuffer> converged_buffer = jacobi_buffers.converged;
   if (matrix_buffer == nil || eigenvalue_buffer == nil ||
-      vector_buffer == nil || parameter_buffer == nil) {
+      vector_buffer == nil || parameter_buffer == nil ||
+      converged_buffer == nil) {
     jacobi_buffers = {};
+    set_status(EIGENG_ERROR_ALLOCATION);
     std::fprintf(stderr, "EigenG Metal error: could not allocate GPU buffers\n");
     return;
   }
@@ -1077,6 +1114,7 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
   [encoder setBuffer:eigenvalue_buffer offset:0 atIndex:1];
   [encoder setBuffer:vector_buffer offset:0 atIndex:2];
   [encoder setBuffer:parameter_buffer offset:0 atIndex:3];
+  [encoder setBuffer:converged_buffer offset:0 atIndex:4];
   [encoder dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(L), 1, 1)
          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
   [encoder endEncoding];
@@ -1084,6 +1122,7 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
   [command_buffer waitUntilCompleted];
 
   if ([command_buffer status] == MTLCommandBufferStatusError) {
+    set_status(EIGENG_ERROR_GPU);
     std::fprintf(stderr, "EigenG Metal error: %s\n",
                  [[[command_buffer error] localizedDescription] UTF8String]);
     return;
@@ -1097,6 +1136,14 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
             static_cast<const float *>([eigenvalue_buffer contents]) +
                 eigenvalue_size / sizeof(float),
             w);
+  set_status(EIGENG_SUCCESS);
+  const int *converged = static_cast<const int *>([converged_buffer contents]);
+  for (int batch = 0; batch < L; ++batch) {
+    if (converged[batch] == 0) {
+      set_status(EIGENG_ERROR_CONVERGENCE, batch);
+      break;
+    }
+  }
 }
 
 extern "C" void
@@ -1109,10 +1156,12 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       *reinterpret_cast<size_t *>(w) =
           sizeof(gpuFloatComplex) * static_cast<size_t>(L) * n * n;
     }
+    set_status(EIGENG_SUCCESS);
     return;
   }
   if (L < 1 || nm < n || n < 1 || m < 1 || m > n ||
       a == nullptr || w == nullptr || n > 512) {
+    set_status(EIGENG_ERROR_ARGUMENT);
     std::fprintf(stderr, "EigenG Metal error: invalid complex batch\n");
     return;
   }
@@ -1122,6 +1171,7 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       w[static_cast<size_t>(batch) * m] = a[offset].x;
       a[offset] = {1.0f, 0.0f};
     }
+    set_status(EIGENG_SUCCESS);
     return;
   }
 
@@ -1149,7 +1199,10 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
   }
 
   std::call_once(metal_init_flag, initialize_metal);
-  if (report_metal_error()) return;
+  if (report_metal_error()) {
+    set_status(EIGENG_ERROR_INIT);
+    return;
+  }
   const size_t matrix_size =
       sizeof(gpuFloatComplex) * static_cast<size_t>(L) * nm * n;
   const size_t eigenvalue_size =
@@ -1180,8 +1233,15 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
   id<MTLBuffer> parameters = [device
       newBufferWithBytes:&params length:sizeof(params)
                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> converged_buffer = [device
+      newBufferWithLength:sizeof(int) * static_cast<size_t>(L)
+                  options:MTLResourceStorageModeShared];
   if (matrix == nil || eigenvalues == nil || vectors == nil ||
-      parameters == nil) return;
+      parameters == nil || converged_buffer == nil) {
+    set_status(EIGENG_ERROR_ALLOCATION);
+    std::fprintf(stderr, "EigenG Metal error: could not allocate GPU buffers\n");
+    return;
+  }
 
   id<MTLCommandBuffer> command = [command_queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -1190,12 +1250,14 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
   [encoder setBuffer:eigenvalues offset:0 atIndex:1];
   [encoder setBuffer:vectors offset:0 atIndex:2];
   [encoder setBuffer:parameters offset:0 atIndex:3];
+  [encoder setBuffer:converged_buffer offset:0 atIndex:4];
   [encoder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
   [encoder endEncoding];
   [command commit];
   [command waitUntilCompleted];
   if ([command status] == MTLCommandBufferStatusError) {
+    set_status(EIGENG_ERROR_GPU);
     std::fprintf(stderr, "EigenG Metal complex error: %s\n",
                  [[[command error] localizedDescription] UTF8String]);
     return;
@@ -1208,15 +1270,23 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
             static_cast<const float *>([eigenvalues contents]) +
                 eigenvalue_size / sizeof(float),
             w);
+  set_status(EIGENG_SUCCESS);
+  const int *converged = static_cast<const int *>([converged_buffer contents]);
+  for (int batch = 0; batch < L; ++batch) {
+    if (converged[batch] == 0) {
+      set_status(EIGENG_ERROR_CONVERGENCE, batch);
+      break;
+    }
+  }
 }
 
 extern "C" int
 eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
                           gpuFloatComplex*a,float*w) {
   if (L < 1 || nm < n || n < 1 || m < 1 || m > n || a == nullptr ||
-      w == nullptr || n > 512) return 5;
+      w == nullptr || n > 512) return set_status(EIGENG_ERROR_ARGUMENT);
   std::call_once(metal_init_flag,initialize_metal);
-  if(report_metal_error())return 1;
+  if(report_metal_error())return set_status(EIGENG_ERROR_INIT);
   struct {uint32_t nm;uint32_t n;} params={
       static_cast<uint32_t>(nm),static_cast<uint32_t>(n)};
   struct {uint32_t n;uint32_t max_iterations;} ql_params={
@@ -1255,7 +1325,8 @@ eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
   id<MTLBuffer>ql_p=[device newBufferWithBytes:&ql_params length:sizeof(ql_params)
       options:MTLResourceStorageModeShared];
   if(!matrix||!d||!e||!u||!beta||!alphas||!p||!zr||!zc||!qmatrix||
-     !errors||!stats||!matrix_p||!ql_p)return 3;
+     !errors||!stats||!matrix_p||!ql_p)
+    return set_status(EIGENG_ERROR_ALLOCATION);
   id<MTLCommandBuffer>command=[command_queue commandBuffer];
   id<MTLComputeCommandEncoder>h=[command computeCommandEncoder];
   [h setComputePipelineState:complex_householder_pipeline];
@@ -1291,7 +1362,12 @@ eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
       threadsPerThreadgroup:MTLSizeMake(256,1,1)];
   [back endEncoding];
   [command commit];[command waitUntilCompleted];
-  if([command status]==MTLCommandBufferStatusError)return 4;
+  if([command status]==MTLCommandBufferStatusError)
+    return set_status(EIGENG_ERROR_GPU);
+  const int*ql_errors=static_cast<const int*>([errors contents]);
+  for(int batch=0;batch<L;++batch)
+    if(ql_errors[batch]!=0)
+      return set_status(EIGENG_ERROR_CONVERGENCE,batch);
   const float*dv=static_cast<const float*>([d contents]);
   const gpuFloatComplex*zv=static_cast<const gpuFloatComplex*>([u contents]);
   for(int batch=0;batch<L;++batch)for(int col=0;col<m;++col){
@@ -1300,6 +1376,6 @@ eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
       a[size_t(batch)*nm*n+row+size_t(col)*nm]=
         zv[size_t(batch)*n*n+row+size_t(col)*n];
   }
-  return 0;
+  return set_status(EIGENG_SUCCESS);
 }
 
