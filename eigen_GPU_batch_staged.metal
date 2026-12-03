@@ -291,41 +291,78 @@ kernel void eigen_ql_staged(
   }
 }
 
+// Back transformation z <- Q z with Q = H_0 H_1 ... H_{n-3}, applied
+// H_{n-3} first. Reflector k is v = reflectors(k+1:n-1, k) (written by
+// eigen_householder_staged), H_k = I - beta_k v v^T, beta_k = 2 / |v|^2;
+// a zero v is the identity.
+//
+// Each threadgroup first computes all beta_k into threadgroup memory. Then
+// each simdgroup owns one column of z and keeps it in registers for the
+// whole reflector sequence: lane l holds rows l, l+32, ... (N <= 512,
+// simdgroup width 32). The grid is (ceil(n / simdgroups per threadgroup), L).
+constant uint BACKTRANSFORM_SIMD_WIDTH = 32;
+constant uint BACKTRANSFORM_MAX_N = 512;
+constant uint BACKTRANSFORM_ROWS_PER_LANE =
+    BACKTRANSFORM_MAX_N / BACKTRANSFORM_SIMD_WIDTH;
+
 kernel void eigen_backtransform_staged(
     device const float *reflectors [[buffer(0)]],
     device float *z [[buffer(1)]],
     constant staged_matrix_params &params [[buffer(2)]],
-    uint lane [[thread_position_in_threadgroup]],
-    uint batch [[threadgroup_position_in_grid]])
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]])
 {
+  constexpr uint W = BACKTRANSFORM_SIMD_WIDTH;
   const uint nm = params.nm;
   const uint n = params.n;
+  const uint batch = group.y;
   reflectors += size_t(batch) * nm * n;
   z += size_t(batch) * n * n;
-  threadgroup float temporary[256];
-  for (uint col = lane; col < n; col += 256) {
-    for (int k = int(n) - 3; k >= 0; --k) {
-      const uint length = n - uint(k) - 1;
-      float norm_squared = 0.0f;
-      for (uint i = 0; i < length; ++i) {
-        const float value =
-            reflectors[uint(k) + 1 + i + size_t(k) * nm];
-        norm_squared += value * value;
-      }
-      if (norm_squared == 0.0f) continue;
-      const float beta = 2.0f / norm_squared;
-      float projection = 0.0f;
-      for (uint i = 0; i < length; ++i) {
-        projection +=
-            reflectors[uint(k) + 1 + i + size_t(k) * nm] *
-            z[uint(k) + 1 + i + size_t(col) * n];
-      }
-      projection *= beta;
-      for (uint i = 0; i < length; ++i) {
-        temporary[lane] =
-            reflectors[uint(k) + 1 + i + size_t(k) * nm] * projection;
-        z[uint(k) + 1 + i + size_t(col) * n] -= temporary[lane];
-      }
+  threadgroup float beta[BACKTRANSFORM_MAX_N];
+
+  for (uint k = simd_group; k + 2 < n; k += simd_groups) {
+    float norm_squared = 0.0f;
+    for (uint r = k + 1 + simd_lane; r < n; r += W) {
+      const float value = reflectors[r + size_t(k) * nm];
+      norm_squared += value * value;
     }
+    norm_squared = simd_sum(norm_squared);
+    if (simd_lane == 0)
+      beta[k] = norm_squared == 0.0f ? 0.0f : 2.0f / norm_squared;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint col = group.x * simd_groups + simd_group;
+  if (col >= n) return;  // after the only barrier
+  const uint slots = (n + W - 1) / W;
+  float y[BACKTRANSFORM_ROWS_PER_LANE];
+#pragma unroll
+  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+    const uint r = simd_lane + W * t;
+    y[t] = (t < slots && r < n) ? z[r + size_t(col) * n] : 0.0f;
+  }
+  for (int k = int(n) - 3; k >= 0; --k) {
+    const float b = beta[k];
+    if (b == 0.0f) continue;  // uniform across the simdgroup
+    device const float *v = reflectors + size_t(k) * nm;  // rows k+1 .. n-1
+    float projection = 0.0f;
+#pragma unroll
+    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+      const uint r = simd_lane + W * t;
+      if (t < slots && r > uint(k) && r < n) projection += v[r] * y[t];
+    }
+    projection = b * simd_sum(projection);
+#pragma unroll
+    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+      const uint r = simd_lane + W * t;
+      if (t < slots && r > uint(k) && r < n) y[t] -= v[r] * projection;
+    }
+  }
+#pragma unroll
+  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+    const uint r = simd_lane + W * t;
+    if (t < slots && r < n) z[r + size_t(col) * n] = y[t];
   }
 }

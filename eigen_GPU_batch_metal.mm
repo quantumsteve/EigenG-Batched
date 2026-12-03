@@ -676,7 +676,8 @@ eigen_GPU_batch_backtransform_parallel_probe(const int nm, const int n,
   [encoder setBuffer:reflector_buffer offset:0 atIndex:0];
   [encoder setBuffer:vector_buffer offset:0 atIndex:1];
   [encoder setBuffer:parameter_buffer offset:0 atIndex:2];
-  [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+  // Same grid as the staged solver: one simdgroup per column of z.
+  [encoder dispatchThreadgroups:MTLSizeMake((n + 7) / 8, 1, 1)
          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [encoder endEncoding];
   [command commit];
@@ -819,7 +820,8 @@ submit_staged_job(const int L, const int nm, const int n,
     [backtransform setBuffer:matrix offset:0 atIndex:0];
     [backtransform setBuffer:vectors offset:0 atIndex:1];
     [backtransform setBuffer:matrix_parameters offset:0 atIndex:2];
-    [backtransform dispatchThreadgroups:MTLSizeMake(L, 1, 1)
+    // One simdgroup (32 threads) per column of z; 8 per threadgroup.
+    [backtransform dispatchThreadgroups:MTLSizeMake((n + 7) / 8, L, 1)
                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [backtransform endEncoding];
   };

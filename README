@@ -446,6 +446,12 @@ Makefile:
   The QL sweep now records its rotations and applies them to each row of the
   eigenvector matrix in one pass, and the final sort applies its column swaps
   in parallel; this reduced N=32 QL GPU time from about 1.9 ms to 0.3 ms.
+  The back transformation computes each reflector's beta once per matrix and
+  gives each eigenvector column to one simdgroup, which keeps the column in
+  registers for the whole reflector sequence. Back-transform GPU time fell
+  from about 17 ms to 0.3 ms at N=256/L=64 and from 47 ms to 0.8 ms at
+  N=512/L=8; total staged time fell from about 57 ms to 40 ms and from
+  176 ms to 130 ms. The real routing thresholds are unchanged.
   Complex Jacobi uses 64 threads and writes only the referenced upper
   triangle. This reduced representative N=128/L=4 time from about 62 ms to
   38 ms, while preserving complex residual and unitarity tests.
