@@ -124,6 +124,9 @@ test-regression: a.out-metal
 bench-complex: a.out-metal
 	./a.out-metal bench-complex
 
+bench-complex-crossover: a.out-metal
+	./a.out-metal bench-complex-crossover
+
 tune-jacobi: a.out-metal
 	/usr/bin/time -p ./a.out-metal tune-jacobi
 
@@ -163,6 +166,6 @@ clean:
 		$(METALLIB) $(PROBELIB) $(LIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
-	bench-crossover bench-warm bench-complex stress test-complex test-complex-staged \
+	bench-crossover bench-warm bench-complex bench-complex-crossover stress test-complex test-complex-staged \
 	tune-jacobi test-routing test-regression probe reflector-complex check install uninstall \
 	test-install clean

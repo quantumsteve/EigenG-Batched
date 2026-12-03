@@ -721,15 +721,102 @@ static int run_complex_benchmark()
 }
 
 
+// Times complex Jacobi, staged Metal and Accelerate cheev over an N x L grid
+// (best of 5 after one warm-up call), to place the routing crossover.
+static int run_complex_crossover_benchmark()
+{
+  constexpr int sizes[] = {4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+  constexpr int batches[] = {1, 2, 4, 8, 16, 32, 64, 128};
+  std::mt19937 generator(31415);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  std::puts("complex crossover: best of 5 (s); winner in last column");
+  for (const int n : sizes) {
+    for (const int batch : batches) {
+      const int nm = n;
+      std::vector<complex> input(static_cast<size_t>(batch) * nm * n);
+      for (int id = 0; id < batch; ++id) {
+        const size_t offset = static_cast<size_t>(id) * nm * n;
+        for (int col = 0; col < n; ++col) {
+          for (int row = 0; row <= col; ++row) {
+            const complex value = {distribution(generator),
+                                   row == col ? 0.0f : distribution(generator)};
+            input[offset + row + static_cast<size_t>(col) * nm] = value;
+            input[offset + col + static_cast<size_t>(row) * nm] =
+                complex_conjugate(value);
+          }
+        }
+      }
+      auto time = [&](auto &&solve) {
+        double best = 1.0e100;
+        for (int sample = 0; sample < 6; ++sample) {
+          std::vector<complex> matrix = input;
+          std::vector<float> values(static_cast<size_t>(batch) * n);
+          const auto start = std::chrono::steady_clock::now();
+          if (!solve(matrix.data(), values.data())) return -1.0;
+          const double elapsed = std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - start).count();
+          if (sample > 0) best = std::min(best, elapsed);
+        }
+        return best;
+      };
+      const double jacobi = time([&](complex *a, float *w) {
+        complex flag = {0, 0};
+        setenv("EIGENG_COMPLEX_STAGED", "0", 1);
+        eigen_GPU_batch_CP(batch, nm, n, n, a, w, &flag, nullptr);
+        unsetenv("EIGENG_COMPLEX_STAGED");
+        return eigen_GPU_batch_last_status(nullptr) == EIGENG_SUCCESS;
+      });
+      const double staged = time([&](complex *a, float *w) {
+        return eigen_GPU_batch_CP_staged(batch, nm, n, n, a, w) ==
+               EIGENG_SUCCESS;
+      });
+      const double accelerate = time([&](complex *a, float *w) {
+        char jobz = 'V', uplo = 'U';
+        int order = n, lda = nm, info = 0, query = -1;
+        __LAPACK_float_complex size_query;
+        std::vector<float> rwork(static_cast<size_t>(std::max(1, 3 * n - 2)));
+        cheev_(&jobz, &uplo, &order,
+               reinterpret_cast<__LAPACK_float_complex *>(a), &lda, w,
+               &size_query, &query, rwork.data(), &info);
+        if (info != 0) return false;
+        std::vector<__LAPACK_float_complex> work(static_cast<size_t>(
+            std::max(1, static_cast<int>(reinterpret_cast<float *>(
+                                             &size_query)[0]))));
+        int lwork = static_cast<int>(work.size());
+        for (int id = 0; id < batch; ++id) {
+          cheev_(&jobz, &uplo, &order,
+                 reinterpret_cast<__LAPACK_float_complex *>(
+                     a + static_cast<size_t>(id) * nm * n),
+                 &lda, w + static_cast<size_t>(id) * n, work.data(), &lwork,
+                 rwork.data(), &info);
+          if (info != 0) return false;
+        }
+        return true;
+      });
+      // A failed solve reports -1 and never wins.
+      auto rank = [](double t) { return t < 0 ? 1.0e100 : t; };
+      const char *winner =
+          rank(jacobi) <= rank(staged) && rank(jacobi) <= rank(accelerate)
+              ? "jacobi"
+          : rank(staged) <= rank(accelerate) ? "staged"
+                                             : "accelerate";
+      std::printf("N=%3d L=%3d jacobi=%.6f staged=%.6f accelerate=%.6f %s\n",
+                  n, batch, jacobi, staged, accelerate, winner);
+    }
+  }
+  return 0;
+}
+
 static int run_complex_routing_test()
 {
   struct route {
     int n;
     int batch;
   };
+  // Both sides of each automatic-routing threshold.
   constexpr route routes[] = {
-      {63, 32}, {64, 15}, {64, 16},
-      {95, 8}, {96, 3}, {96, 4}, {128, 4}};
+      {15, 255}, {15, 256}, {16, 31}, {16, 32}, {31, 32}, {32, 15},
+      {32, 16}, {63, 16}, {64, 7}, {64, 8}, {127, 8}, {128, 3}, {128, 4}};
   for (const route &test : routes) {
     const int nm = test.n + (test.n & 1);
     std::vector<complex> matrix(
@@ -1016,8 +1103,10 @@ static int run_regression_test()
     const std::vector<complex> original = a;
     std::vector<float> w(static_cast<size_t>(batch) * n);
     complex complex_flag = {0, 0};
+    setenv("EIGENG_COMPLEX_STAGED", "0", 1);  // force Jacobi
     eigen_GPU_batch_CP(batch, nm, n, n, a.data(), w.data(), &complex_flag,
                        nullptr);
+    unsetenv("EIGENG_COMPLEX_STAGED");
     failures += report("complex Jacobi N=16 scale=1e-9",
                        check_complex_batch(original, a, w, batch, nm, n));
   }
@@ -1348,8 +1437,10 @@ static int run_regression_test()
     std::vector<float> w(static_cast<size_t>(batch) * n);
     complex complex_flag = {0, 0};
     setenv("EIGENG_METAL_COMPLEX_SWEEPS", "1", 1);
+    setenv("EIGENG_COMPLEX_STAGED", "0", 1);  // force Jacobi
     eigen_GPU_batch_CP(batch, nm, n, n, a.data(), w.data(), &complex_flag,
                        nullptr);
+    unsetenv("EIGENG_COMPLEX_STAGED");
     unsetenv("EIGENG_METAL_COMPLEX_SWEEPS");
     int failed_matrix = -2;
     // Matrix 0 is diagonal and converges at once; matrix 1 cannot in one
@@ -1384,6 +1475,130 @@ static int run_regression_test()
     failures += report("async submission reports busy pool", ok);
   }
 
+  // Jacobi rotations: lane 0 overwrote a_pp, a_qq, a_pq while lanes in the
+  // other simdgroup could still be reading them (complex: 64 threads). The
+  // race is nondeterministic and showed with many matrices in flight.
+  {
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    bool complex_ok = true;
+    for (int repeat = 0; repeat < 3 && complex_ok; ++repeat) {
+      for (const int n : {16, 32, 48}) {
+        const int nm = n, batch = 64;
+        std::vector<complex> a(static_cast<size_t>(batch) * nm * n);
+        for (int id = 0; id < batch; ++id) {
+          const size_t offset = static_cast<size_t>(id) * nm * n;
+          for (int col = 0; col < n; ++col) {
+            for (int row = 0; row <= col; ++row) {
+              const complex value = {distribution(generator),
+                                     row == col ? 0.0f
+                                                : distribution(generator)};
+              a[offset + row + static_cast<size_t>(col) * nm] = value;
+              a[offset + col + static_cast<size_t>(row) * nm] =
+                  complex_conjugate(value);
+            }
+          }
+        }
+        const std::vector<complex> original = a;
+        std::vector<float> w(static_cast<size_t>(batch) * n);
+        complex complex_flag = {0, 0};
+        setenv("EIGENG_COMPLEX_STAGED", "0", 1);
+        eigen_GPU_batch_CP(batch, nm, n, n, a.data(), w.data(), &complex_flag,
+                           nullptr);
+        unsetenv("EIGENG_COMPLEX_STAGED");
+        complex_ok = complex_ok &&
+                     eigen_GPU_batch_last_status(nullptr) == EIGENG_SUCCESS &&
+                     check_complex_batch(original, a, w, batch, nm, n);
+      }
+    }
+    failures += report("complex Jacobi L=64 N=16..48 (rotation race)",
+                       complex_ok);
+    bool real_ok = true;
+    setenv("EIGENG_METAL_CUTOFF", "513", 1);  // keep these on Jacobi
+    for (int repeat = 0; repeat < 3 && real_ok; ++repeat) {
+      for (const int n : {16, 32, 64}) {
+        const int nm = n, batch = 64;
+        std::vector<float> a = random_symmetric(generator, batch, nm, n, 1.0f);
+        const std::vector<float> original = a;
+        std::vector<float> w(static_cast<size_t>(batch) * n);
+        eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(),
+                           &workspace_flag, nullptr);
+        real_ok = real_ok &&
+                  eigen_GPU_batch_last_status(nullptr) == EIGENG_SUCCESS &&
+                  check_real_batch(original, a, w, batch, nm, n, n);
+      }
+    }
+    unsetenv("EIGENG_METAL_CUTOFF");
+    failures += report("real Jacobi L=64 N=16..64 (rotation race)", real_ok);
+  }
+
+  // Complex Accelerate route (small batches): upper triangle only, the
+  // diagonal's imaginary part ignored, and exactly m eigenvalues per matrix.
+  {
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    const int n = 24, nm = 25, batch = 3, m = 7, guard = 32;
+    std::vector<complex> original(static_cast<size_t>(batch) * nm * n,
+                                  {0, 0});
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        for (int row = 0; row < col; ++row) {
+          const complex value = {distribution(generator),
+                                 distribution(generator)};
+          original[offset + row + static_cast<size_t>(col) * nm] = value;
+          original[offset + col + static_cast<size_t>(row) * nm] =
+              complex_conjugate(value);
+        }
+        original[offset + col + static_cast<size_t>(col) * nm] =
+            {distribution(generator), 0.0f};
+      }
+    }
+    std::vector<complex> a = original;
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        a[offset + col + static_cast<size_t>(col) * nm].y = NAN;
+        for (int row = col + 1; row < nm; ++row)
+          a[offset + row + static_cast<size_t>(col) * nm] = {NAN, NAN};
+      }
+    }
+    const float sentinel = 12345.0f;
+    std::vector<float> w(static_cast<size_t>(batch) * m + guard, sentinel);
+    complex complex_flag = {0, 0};
+    eigen_GPU_batch_CP(batch, nm, n, m, a.data(), w.data(), &complex_flag,
+                       nullptr);
+    bool ok = eigen_GPU_batch_last_status(nullptr) == EIGENG_SUCCESS;
+    for (int i = 0; i < guard; ++i)
+      ok = ok && w[static_cast<size_t>(batch) * m + i] == sentinel;
+    // Compare the m eigenpairs with a full forced-staged solve.
+    std::vector<complex> full = original;
+    std::vector<float> full_w(static_cast<size_t>(batch) * n);
+    ok = ok && eigen_GPU_batch_CP_staged(batch, nm, n, n, full.data(),
+                                         full_w.data()) == EIGENG_SUCCESS;
+    const float epsilon = std::numeric_limits<float>::epsilon();
+    for (int id = 0; id < batch && ok; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < m; ++col) {
+        const float lambda = w[static_cast<size_t>(id) * m + col];
+        ok = ok && std::abs(lambda - full_w[static_cast<size_t>(id) * n + col])
+                       <= 256.0f * n * epsilon;
+        for (int row = 0; row < n && ok; ++row) {
+          complex actual = {0.0f, 0.0f};
+          for (int k = 0; k < n; ++k)
+            actual = complex_add(actual, complex_multiply(
+                original[offset + row + static_cast<size_t>(k) * nm],
+                a[offset + k + static_cast<size_t>(col) * nm]));
+          const complex v = a[offset + row + static_cast<size_t>(col) * nm];
+          actual.x -= lambda * v.x;
+          actual.y -= lambda * v.y;
+          ok = std::isfinite(v.x) && std::isfinite(v.y) &&
+               complex_magnitude(actual) <= 64.0f * n * epsilon;
+        }
+      }
+    }
+    failures += report("complex Accelerate N=24 L=3 m=7, NaN lower triangle",
+                       ok);
+  }
+
   std::printf("%d regression failure(s)\n", failures);
   return failures;
 }
@@ -1416,6 +1631,8 @@ int main(int argc, char **argv)
     return run_jacobi_tuning();
   if (argc == 2 && std::string(argv[1]) == "bench-complex")
     return run_complex_benchmark();
+  if (argc == 2 && std::string(argv[1]) == "bench-complex-crossover")
+    return run_complex_crossover_benchmark();
   if (argc == 2 && std::string(argv[1]) == "test-complex-routing")
     return run_complex_routing_test();
   const bool staged = argc == 2 && std::string(argv[1]) == "staged";

@@ -328,25 +328,33 @@ Makefile:
   path.
   Complex Hermitian matrices use the same column-major `nm` layout; only the
   upper triangle is read, diagonal imaginary parts are ignored, and returned
-  eigenvalues are real float. The complex path currently uses cyclic Jacobi
-  rather than the staged real solver.
+  eigenvalues are real float.
+  Complex matrices are routed among three solvers: the staged Householder/QL
+  Metal solver, Metal Jacobi, and Accelerate cheev. Without overrides,
+  staged Metal is selected for 16<=N<32 with L>=32, 32<=N<64 with L>=16,
+  64<=N<128 with L>=8 and N>=128 with L>=4; Metal Jacobi for N<16 with
+  L>=256; Accelerate otherwise. These thresholds were measured on an Apple
+  M5 Pro with `make TARGET=METAL bench-complex-crossover`, which times all
+  three over an N x L grid. Set EIGENG_COMPLEX_STAGED=1 to force staged
+  Metal or 0 to force Jacobi.
+  The staged complex solver reduces the Hermitian matrix to a real
+  tridiagonal one with reflectors H = I - beta u u^H (beta real) and a
+  Hermitian rank-2 update, solves it with the real QL kernel, and applies
+  the phases and reflectors directly to the real eigenvectors, without
+  forming Q; each eigenvector column stays in registers during the back
+  transformation. It reuses up to four pooled buffer sets of the same shape.
+  Relative to the first staged version it is 1.4x-3.3x faster over that
+  grid (for example N=128/L=64: 25 ms -> 11 ms; N=256/L=64: 188 ms ->
+  56 ms). Set EIGENG_METAL_PROFILE=1 to print GPU and wall time per stage.
   Run `make TARGET=METAL test-complex` to check complex Hermitian residuals,
   unitary eigenvectors, sorting, padded leading dimensions, and that poisoned
-  lower triangles are not read.
+  lower triangles are not read; `make TARGET=METAL test-complex-staged` runs
+  the same checks with staged Metal forced.
   Run `make TARGET=METAL reflector-complex` to verify exact complex
   Householder metadata. It checks Q^H A Q against a phase-corrected real
   tridiagonal, preserves `beta`, `u`, and `alpha`, and then validates complete
   complex eigenpairs after reverse reflector application and final phase
-  correction. This is currently a validation path; production complex solves
-  remain on Jacobi until staged back-transform performance is competitive.
-  `make TARGET=METAL test-complex-staged` validates the promoted GPU staged
-  complex pipeline through N=128. Parallel tiled Householder makes it
-  approximately 5% faster at N=64/L=16 and 12% faster at N=128/L=4; Jacobi
-  remains faster for smaller matrices. It remains opt-in while routing is
-  tuned by workload shape.
-  Automatic complex routing selects staged Metal at 64<=N<96 with L>=16 and
-  N>=96 with L>=4. Set EIGENG_COMPLEX_STAGED=1 to force staged Metal or 0 to
-  force Jacobi.
+  correction.
   Jacobi defaults are 32 sweeps with tolerance 8*float-epsilon for real float
   and 4*float-epsilon for complex float. Override with
   EIGENG_METAL_REAL_TOL/SWEEPS and EIGENG_METAL_COMPLEX_TOL/SWEEPS.
@@ -427,6 +435,9 @@ Makefile:
   QL now uses 256 threads through N=256 and 512 threads for larger matrices.
   At N=512 it performs 843 sweeps and 226,271 rotations; adaptive width reduced
   QL GPU time to about 106 ms and total staged time to about 186 ms.
+  The QL sweep now records its rotations and applies them to each row of the
+  eigenvector matrix in one pass, and the final sort applies its column swaps
+  in parallel; this reduced N=32 QL GPU time from about 1.9 ms to 0.3 ms.
   Complex Jacobi uses 64 threads and writes only the referenced upper
   triangle. This reduced representative N=128/L=4 time from about 62 ms to
   38 ms, while preserving complex residual and unitarity tests.

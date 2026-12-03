@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -31,7 +32,6 @@ static id<MTLComputePipelineState> pipeline;
 static id<MTLComputePipelineState> complex_pipeline;
 static id<MTLComputePipelineState> complex_reflector_probe_pipeline;
 static id<MTLComputePipelineState> complex_householder_pipeline;
-static id<MTLComputePipelineState> complex_prepare_pipeline;
 static id<MTLComputePipelineState> complex_backtransform_pipeline;
 static id<MTLComputePipelineState> householder_probe_pipeline;
 static id<MTLComputePipelineState> householder_parallel_pipeline;
@@ -80,9 +80,79 @@ struct staged_buffer_bundle {
   id<MTLBuffer> ql_parameters;
 };
 
-constexpr size_t STAGED_POOL_SIZE = 4;
-static std::vector<std::unique_ptr<staged_buffer_bundle>> staged_buffer_pool;
-static std::mutex staged_job_mutex;
+struct complex_staged_bundle {
+  int L = 0;
+  int nm = 0;
+  int n = 0;
+  bool in_use = false;
+  id<MTLBuffer> matrix;      // L * nm * n complex: input, then reduced
+  id<MTLBuffer> diagonal;    // L * n
+  id<MTLBuffer> off_diagonal;
+  id<MTLBuffer> reflectors;  // L * n * n complex
+  id<MTLBuffer> betas;       // L * n
+  id<MTLBuffer> alphas;      // L * n complex
+  id<MTLBuffer> real_vectors;  // L * n * n: QL eigenvectors
+  id<MTLBuffer> vectors;     // L * n * n complex: result
+  id<MTLBuffer> ql_errors;
+  id<MTLBuffer> ql_statistics;
+  id<MTLBuffer> matrix_parameters;
+  id<MTLBuffer> ql_parameters;
+};
+
+// Up to POOL_SIZE reusable buffer bundles. Bundles of the requested shape
+// are reused; otherwise a free bundle is reset to that shape.
+template <class Bundle> struct bundle_pool {
+  static constexpr size_t POOL_SIZE = 4;
+  std::mutex mutex;
+  std::vector<std::unique_ptr<Bundle>> bundles;
+};
+
+static bundle_pool<staged_buffer_bundle> staged_pool;
+static bundle_pool<complex_staged_bundle> complex_staged_pool;
+
+// Returns a pooled bundle marked in_use, or null when all are in use. Its
+// shape fields are already set to (L, nm, n); its Metal buffers are nil
+// unless the bundle already had exactly that shape. Shape fields of pooled
+// bundles are only written here, under the mutex.
+template <class Bundle>
+Bundle *acquire_bundle(bundle_pool<Bundle> &pool, const int L, const int nm,
+                       const int n)
+{
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  for (const auto &bundle : pool.bundles) {
+    if (!bundle->in_use && bundle->L == L && bundle->nm == nm &&
+        bundle->n == n) {
+      bundle->in_use = true;
+      return bundle.get();
+    }
+  }
+  Bundle *selected = nullptr;
+  if (pool.bundles.size() < bundle_pool<Bundle>::POOL_SIZE) {
+    pool.bundles.push_back(std::make_unique<Bundle>());
+    selected = pool.bundles.back().get();
+  } else {
+    for (const auto &bundle : pool.bundles) {
+      if (!bundle->in_use) {
+        selected = bundle.get();
+        break;
+      }
+    }
+  }
+  if (selected == nullptr) return nullptr;
+  *selected = Bundle{};
+  selected->in_use = true;
+  selected->L = L;
+  selected->nm = nm;
+  selected->n = n;
+  return selected;
+}
+
+template <class Bundle>
+void release_bundle(bundle_pool<Bundle> &pool, Bundle *bundle)
+{
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  bundle->in_use = false;
+}
 
 struct staged_job {
   id<MTLCommandBuffer> command;
@@ -98,51 +168,9 @@ struct staged_job {
   std::unique_ptr<staged_buffer_bundle> transient;
 };
 
-// Returns a pooled bundle marked in_use, or null when all are in use. Its
-// shape fields are already set to (L, nm, n); its Metal buffers are nil
-// unless the bundle already had exactly that shape. Shape fields of pooled
-// bundles are only written here, under the mutex.
-staged_buffer_bundle *
-acquire_staged_buffers(const int L, const int nm, const int n)
-{
-  std::lock_guard<std::mutex> lock(staged_job_mutex);
-  for (const auto &bundle : staged_buffer_pool) {
-    if (!bundle->in_use && bundle->L == L && bundle->nm == nm &&
-        bundle->n == n) {
-      bundle->in_use = true;
-      return bundle.get();
-    }
-  }
-  staged_buffer_bundle *selected = nullptr;
-  if (staged_buffer_pool.size() < STAGED_POOL_SIZE) {
-    staged_buffer_pool.push_back(std::make_unique<staged_buffer_bundle>());
-    selected = staged_buffer_pool.back().get();
-  } else {
-    for (const auto &bundle : staged_buffer_pool) {
-      if (!bundle->in_use) {
-        selected = bundle.get();
-        break;
-      }
-    }
-  }
-  if (selected == nullptr) return nullptr;
-  *selected = staged_buffer_bundle{};
-  selected->in_use = true;
-  selected->L = L;
-  selected->nm = nm;
-  selected->n = n;
-  return selected;
-}
-
-void release_staged_buffers(staged_buffer_bundle *buffers)
-{
-  std::lock_guard<std::mutex> lock(staged_job_mutex);
-  buffers->in_use = false;
-}
-
 void release_job_buffers(staged_job *job)
 {
-  if (job->transient == nullptr) release_staged_buffers(job->buffers);
+  if (job->transient == nullptr) release_bundle(staged_pool, job->buffers);
 }
 
 struct jacobi_buffer_bundle {
@@ -239,7 +267,6 @@ void initialize_metal()
                 &backtransform_parallel_pipeline},
       std::pair{@"eigen_complex_householder_staged",
                 &complex_householder_pipeline},
-      std::pair{@"eigen_complex_prepare_staged", &complex_prepare_pipeline},
       std::pair{@"eigen_complex_backtransform_staged",
                 &complex_backtransform_pipeline}}) {
     *target = make_pipeline(library, name, &metal_error);
@@ -255,7 +282,6 @@ bool report_metal_error()
 {
   if (pipeline != nil && complex_pipeline != nil &&
       complex_householder_pipeline != nil &&
-      complex_prepare_pipeline != nil &&
       complex_backtransform_pipeline != nil &&
       householder_parallel_pipeline != nil &&
       ql_parallel_pipeline != nil &&
@@ -694,7 +720,8 @@ submit_staged_job(const int L, const int nm, const int n,
   const size_t vector_count = static_cast<size_t>(L) * n * n;
   const size_t diagonal_count = static_cast<size_t>(L) * n;
   std::unique_ptr<staged_job> job(new staged_job{
-      nil, acquire_staged_buffers(L, nm, n), L, nm, n, m, a, w, nullptr});
+      nil, acquire_bundle(staged_pool, L, nm, n), L, nm, n, m, a, w,
+      nullptr});
   if (job->buffers == nullptr) {
     // Pool exhausted. Asynchronous callers get null (documented); a
     // synchronous call uses a temporary bundle instead of failing.
@@ -1184,17 +1211,67 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       complex_policy != nullptr &&
       (std::strcmp(complex_policy, "0") == 0 ||
        std::strcmp(complex_policy, "false") == 0);
+  // Automatic routing (measured on an M5 Pro with bench-complex-crossover):
+  // staged Metal for batches large enough to fill the GPU, Metal Jacobi for
+  // very small matrices in very large batches, Accelerate cheev otherwise.
   const bool automatic_staged =
-      complex_policy == nullptr &&
-      ((n >= 64 && n < 96 && L >= 16) ||
-       (n >= 96 && L >= 4));
-  if ((force_staged || automatic_staged) && !force_jacobi) {
+      (n >= 16 && n < 32 && L >= 32) || (n >= 32 && n < 64 && L >= 16) ||
+      (n >= 64 && n < 128 && L >= 8) || (n >= 128 && L >= 4);
+  const bool automatic_jacobi = n < 16 && L >= 256;
+  const bool use_staged =
+      force_staged || (complex_policy == nullptr && automatic_staged);
+  const bool use_jacobi =
+      force_jacobi || (complex_policy == nullptr && automatic_jacobi);
+  if (use_staged && !force_jacobi) {
     const int status =
         eigen_GPU_batch_CP_staged(L, nm, n, m, a, w);
     if (status != 0) {
       std::fprintf(stderr,
                    "EigenG Metal staged complex solve error: %d\n", status);
     }
+    return;
+  }
+  if (!use_jacobi) {
+    // Upper triangle only; cheev ignores the imaginary part of the diagonal.
+    char jobz = 'V';
+    char uplo = 'U';
+    int order = n;
+    int leading_dimension = nm;
+    int info = 0;
+    int workspace_query = -1;
+    __LAPACK_float_complex workspace_size;
+    std::vector<float> real_workspace(static_cast<size_t>(3 * n - 2));
+    std::vector<float> eigenvalues(static_cast<size_t>(n));
+    cheev_(&jobz, &uplo, &order, reinterpret_cast<__LAPACK_float_complex *>(a),
+           &leading_dimension, eigenvalues.data(), &workspace_size,
+           &workspace_query, real_workspace.data(), &info);
+    if (info != 0) {
+      set_status(EIGENG_ERROR_ARGUMENT);
+      std::fprintf(stderr, "EigenG Accelerate error: workspace query %d\n",
+                   info);
+      return;
+    }
+    std::vector<__LAPACK_float_complex> lapack_workspace(static_cast<size_t>(
+        std::max(1, static_cast<int>(
+                        reinterpret_cast<const float *>(&workspace_size)[0]))));
+    for (int batch = 0; batch < L; ++batch) {
+      int lapack_workspace_size = static_cast<int>(lapack_workspace.size());
+      info = 0;
+      cheev_(&jobz, &uplo, &order,
+             reinterpret_cast<__LAPACK_float_complex *>(
+                 a + static_cast<size_t>(batch) * nm * n),
+             &leading_dimension, eigenvalues.data(), lapack_workspace.data(),
+             &lapack_workspace_size, real_workspace.data(), &info);
+      if (info != 0) {
+        set_status(info > 0 ? EIGENG_ERROR_CONVERGENCE
+                            : EIGENG_ERROR_ARGUMENT, batch);
+        std::fprintf(stderr, "EigenG Accelerate error: solve %d\n", info);
+        return;
+      }
+      std::copy(eigenvalues.begin(), eigenvalues.begin() + m,
+                w + static_cast<size_t>(batch) * m);
+    }
+    set_status(EIGENG_SUCCESS);
     return;
   }
 
@@ -1281,101 +1358,160 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
 }
 
 extern "C" int
-eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
-                          gpuFloatComplex*a,float*w) {
+eigen_GPU_batch_CP_staged(const int L, const int nm, const int n, const int m,
+                          gpuFloatComplex *a, float *w)
+{
   if (L < 1 || nm < n || n < 1 || m < 1 || m > n || a == nullptr ||
       w == nullptr || n > 512) return set_status(EIGENG_ERROR_ARGUMENT);
-  std::call_once(metal_init_flag,initialize_metal);
-  if(report_metal_error())return set_status(EIGENG_ERROR_INIT);
-  struct {uint32_t nm;uint32_t n;} params={
-      static_cast<uint32_t>(nm),static_cast<uint32_t>(n)};
-  struct {uint32_t n;uint32_t max_iterations;} ql_params={
-      static_cast<uint32_t>(n),256};
-  const size_t matrix_count=size_t(L)*nm*n;
-  const size_t vector_count=size_t(L)*n*n;
-  const size_t diagonal_count=size_t(L)*n;
-  id<MTLBuffer>matrix=[device newBufferWithBytes:a
-      length:sizeof(gpuFloatComplex)*matrix_count options:MTLResourceStorageModeShared];
-  id<MTLBuffer>d=[device newBufferWithLength:sizeof(float)*diagonal_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>e=[device newBufferWithLength:sizeof(float)*diagonal_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>u=[device newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>beta=[device newBufferWithLength:sizeof(float)*diagonal_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>alphas=[device
-      newBufferWithLength:sizeof(gpuFloatComplex)*diagonal_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>p=[device newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>zr=[device newBufferWithLength:sizeof(float)*vector_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>zc=[device newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>qmatrix=[device
-      newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>errors=[device newBufferWithLength:sizeof(int)*L
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>stats=[device newBufferWithLength:sizeof(uint64_t)*L*2
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>matrix_p=[device newBufferWithBytes:&params length:sizeof(params)
-      options:MTLResourceStorageModeShared];
-  id<MTLBuffer>ql_p=[device newBufferWithBytes:&ql_params length:sizeof(ql_params)
-      options:MTLResourceStorageModeShared];
-  if(!matrix||!d||!e||!u||!beta||!alphas||!p||!zr||!zc||!qmatrix||
-     !errors||!stats||!matrix_p||!ql_p)
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return set_status(EIGENG_ERROR_INIT);
+
+  struct { uint32_t nm; uint32_t n; } matrix_params = {
+      static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
+  struct { uint32_t n; uint32_t max_iterations; } ql_params = {
+      static_cast<uint32_t>(n), 256};
+  const size_t matrix_count = static_cast<size_t>(L) * nm * n;
+  const size_t vector_count = static_cast<size_t>(L) * n * n;
+  const size_t diagonal_count = static_cast<size_t>(L) * n;
+
+  // Pooled buffers; a temporary bundle when all pooled ones are in use.
+  std::unique_ptr<complex_staged_bundle> transient;
+  complex_staged_bundle *buffers = acquire_bundle(complex_staged_pool, L, nm, n);
+  if (buffers == nullptr) {
+    transient = std::make_unique<complex_staged_bundle>();
+    buffers = transient.get();
+  }
+  struct releaser {
+    complex_staged_bundle *buffers;
+    bool pooled;
+    ~releaser() { if (pooled) release_bundle(complex_staged_pool, buffers); }
+  } release_on_exit{buffers, transient == nullptr};
+
+  auto shared = [](size_t bytes) {
+    return [device newBufferWithLength:bytes
+                               options:MTLResourceStorageModeShared];
+  };
+  if (buffers->matrix == nil) {
+    buffers->matrix = shared(sizeof(gpuFloatComplex) * matrix_count);
+    buffers->diagonal = shared(sizeof(float) * diagonal_count);
+    buffers->off_diagonal = shared(sizeof(float) * diagonal_count);
+    buffers->reflectors = shared(sizeof(gpuFloatComplex) * vector_count);
+    buffers->betas = shared(sizeof(float) * diagonal_count);
+    buffers->alphas = shared(sizeof(gpuFloatComplex) * diagonal_count);
+    buffers->real_vectors = shared(sizeof(float) * vector_count);
+    buffers->vectors = shared(sizeof(gpuFloatComplex) * vector_count);
+    buffers->ql_errors = shared(sizeof(int) * static_cast<size_t>(L));
+    buffers->ql_statistics =
+        shared(sizeof(uint64_t) * static_cast<size_t>(L) * 2);
+    buffers->matrix_parameters =
+        [device newBufferWithBytes:&matrix_params length:sizeof(matrix_params)
+                           options:MTLResourceStorageModeShared];
+    buffers->ql_parameters =
+        [device newBufferWithBytes:&ql_params length:sizeof(ql_params)
+                           options:MTLResourceStorageModeShared];
+  }
+  if (buffers->matrix == nil || buffers->diagonal == nil ||
+      buffers->off_diagonal == nil || buffers->reflectors == nil ||
+      buffers->betas == nil || buffers->alphas == nil ||
+      buffers->real_vectors == nil || buffers->vectors == nil ||
+      buffers->ql_errors == nil || buffers->ql_statistics == nil ||
+      buffers->matrix_parameters == nil || buffers->ql_parameters == nil) {
+    buffers->matrix = nil;  // force reallocation by the next user
     return set_status(EIGENG_ERROR_ALLOCATION);
-  id<MTLCommandBuffer>command=[command_queue commandBuffer];
-  id<MTLComputeCommandEncoder>h=[command computeCommandEncoder];
-  [h setComputePipelineState:complex_householder_pipeline];
-  [h setBuffer:matrix offset:0 atIndex:0];[h setBuffer:d offset:0 atIndex:1];
-  [h setBuffer:e offset:0 atIndex:2];[h setBuffer:u offset:0 atIndex:3];
-  [h setBuffer:beta offset:0 atIndex:4];[h setBuffer:alphas offset:0 atIndex:5];
-  [h setBuffer:p offset:0 atIndex:6];[h setBuffer:matrix_p offset:0 atIndex:7];
-  [h dispatchThreadgroups:MTLSizeMake(L,1,1)
-      threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-  [h endEncoding];
-  id<MTLComputeCommandEncoder>q=[command computeCommandEncoder];
-  [q setComputePipelineState:ql_parallel_pipeline];
-  [q setBuffer:d offset:0 atIndex:0];[q setBuffer:e offset:0 atIndex:1];
-  [q setBuffer:zr offset:0 atIndex:2];[q setBuffer:errors offset:0 atIndex:3];
-  [q setBuffer:stats offset:0 atIndex:4];[q setBuffer:ql_p offset:0 atIndex:5];
-  [q dispatchThreadgroups:MTLSizeMake(L,1,1)
-      threadsPerThreadgroup:MTLSizeMake(n>256?512:256,1,1)];
-  [q endEncoding];
-  id<MTLComputeCommandEncoder>prepare=[command computeCommandEncoder];
-  [prepare setComputePipelineState:complex_prepare_pipeline];
-  [prepare setBuffer:zr offset:0 atIndex:0];[prepare setBuffer:zc offset:0 atIndex:1];
-  [prepare setBuffer:matrix_p offset:0 atIndex:2];
-  [prepare dispatchThreads:MTLSizeMake(n*n,L,1)
-      threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256,n*n),1,1)];
-  [prepare endEncoding];
-  id<MTLComputeCommandEncoder>back=[command computeCommandEncoder];
-  [back setComputePipelineState:complex_backtransform_pipeline];
-  [back setBuffer:u offset:0 atIndex:0];[back setBuffer:beta offset:0 atIndex:1];
-  [back setBuffer:zc offset:0 atIndex:2];[back setBuffer:alphas offset:0 atIndex:3];
-  [back setBuffer:qmatrix offset:0 atIndex:4];[back setBuffer:u offset:0 atIndex:5];
-  [back setBuffer:matrix_p offset:0 atIndex:6];
-  [back dispatchThreadgroups:MTLSizeMake(L,1,1)
-      threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-  [back endEncoding];
-  [command commit];[command waitUntilCompleted];
-  if([command status]==MTLCommandBufferStatusError)
-    return set_status(EIGENG_ERROR_GPU);
-  const int*ql_errors=static_cast<const int*>([errors contents]);
-  for(int batch=0;batch<L;++batch)
-    if(ql_errors[batch]!=0)
-      return set_status(EIGENG_ERROR_CONVERGENCE,batch);
-  const float*dv=static_cast<const float*>([d contents]);
-  const gpuFloatComplex*zv=static_cast<const gpuFloatComplex*>([u contents]);
-  for(int batch=0;batch<L;++batch)for(int col=0;col<m;++col){
-    w[size_t(batch)*m+col]=dv[size_t(batch)*n+col];
-    for(int row=0;row<n;++row)
-      a[size_t(batch)*nm*n+row+size_t(col)*nm]=
-        zv[size_t(batch)*n*n+row+size_t(col)*n];
+  }
+  std::memcpy([buffers->matrix contents], a,
+              sizeof(gpuFloatComplex) * matrix_count);
+
+  auto encode_householder = [&](id<MTLCommandBuffer> command) {
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:complex_householder_pipeline];
+    [encoder setBuffer:buffers->matrix offset:0 atIndex:0];
+    [encoder setBuffer:buffers->diagonal offset:0 atIndex:1];
+    [encoder setBuffer:buffers->off_diagonal offset:0 atIndex:2];
+    [encoder setBuffer:buffers->reflectors offset:0 atIndex:3];
+    [encoder setBuffer:buffers->betas offset:0 atIndex:4];
+    [encoder setBuffer:buffers->alphas offset:0 atIndex:5];
+    [encoder setBuffer:buffers->matrix_parameters offset:0 atIndex:6];
+    [encoder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [encoder endEncoding];
+  };
+  auto encode_ql = [&](id<MTLCommandBuffer> command) {
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:ql_parallel_pipeline];
+    [encoder setBuffer:buffers->diagonal offset:0 atIndex:0];
+    [encoder setBuffer:buffers->off_diagonal offset:0 atIndex:1];
+    [encoder setBuffer:buffers->real_vectors offset:0 atIndex:2];
+    [encoder setBuffer:buffers->ql_errors offset:0 atIndex:3];
+    [encoder setBuffer:buffers->ql_statistics offset:0 atIndex:4];
+    [encoder setBuffer:buffers->ql_parameters offset:0 atIndex:5];
+    [encoder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(n > 256 ? 512 : 256, 1, 1)];
+    [encoder endEncoding];
+  };
+  auto encode_backtransform = [&](id<MTLCommandBuffer> command) {
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:complex_backtransform_pipeline];
+    [encoder setBuffer:buffers->reflectors offset:0 atIndex:0];
+    [encoder setBuffer:buffers->betas offset:0 atIndex:1];
+    [encoder setBuffer:buffers->real_vectors offset:0 atIndex:2];
+    [encoder setBuffer:buffers->alphas offset:0 atIndex:3];
+    [encoder setBuffer:buffers->vectors offset:0 atIndex:4];
+    [encoder setBuffer:buffers->matrix_parameters offset:0 atIndex:5];
+    // One simdgroup (32 threads) per eigenvector column; 8 per threadgroup.
+    [encoder dispatchThreadgroups:MTLSizeMake((n + 7) / 8, L, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [encoder endEncoding];
+  };
+
+  if (std::getenv("EIGENG_METAL_PROFILE") != nullptr) {
+    // One command buffer per stage, timed separately.
+    const std::pair<const char *, std::function<void(id<MTLCommandBuffer>)>>
+        stages[] = {{"householder", encode_householder},
+                    {"ql", encode_ql},
+                    {"backtransform", encode_backtransform}};
+    for (const auto &[name, encode] : stages) {
+      id<MTLCommandBuffer> command = [command_queue commandBuffer];
+      encode(command);
+      const auto start = std::chrono::steady_clock::now();
+      [command commit];
+      [command waitUntilCompleted];
+      if ([command status] == MTLCommandBufferStatusError)
+        return set_status(EIGENG_ERROR_GPU);
+      std::fprintf(stderr,
+          "EIGENG_PROFILE complex N=%d L=%d stage=%s gpu=%.6fs wall=%.6fs\n",
+          n, L, name, command.GPUEndTime - command.GPUStartTime,
+          std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - start).count());
+    }
+  } else {
+    id<MTLCommandBuffer> command = [command_queue commandBuffer];
+    encode_householder(command);
+    encode_ql(command);
+    encode_backtransform(command);
+    [command commit];
+    [command waitUntilCompleted];
+    if ([command status] == MTLCommandBufferStatusError)
+      return set_status(EIGENG_ERROR_GPU);
+  }
+
+  const int *ql_errors = static_cast<const int *>([buffers->ql_errors contents]);
+  for (int batch = 0; batch < L; ++batch)
+    if (ql_errors[batch] != 0)
+      return set_status(EIGENG_ERROR_CONVERGENCE, batch);
+  const float *d = static_cast<const float *>([buffers->diagonal contents]);
+  const gpuFloatComplex *z =
+      static_cast<const gpuFloatComplex *>([buffers->vectors contents]);
+  for (int batch = 0; batch < L; ++batch) {
+    for (int col = 0; col < m; ++col) {
+      w[static_cast<size_t>(batch) * m + col] =
+          d[static_cast<size_t>(batch) * n + col];
+      std::memcpy(a + static_cast<size_t>(batch) * nm * n +
+                      static_cast<size_t>(col) * nm,
+                  z + static_cast<size_t>(batch) * n * n +
+                      static_cast<size_t>(col) * n,
+                  sizeof(gpuFloatComplex) * n);
+    }
   }
   return set_status(EIGENG_SUCCESS);
 }
-

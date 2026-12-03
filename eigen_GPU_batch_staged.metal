@@ -140,6 +140,13 @@ kernel void eigen_ql_staged(
   threadgroup float off_diagonal_update[513];
   threadgroup float local_d[513];
   threadgroup float local_e[513];
+  // Rotations of the current QL sweep, applied to z after the sweep.
+  threadgroup float rotation_cosine[513];
+  threadgroup float rotation_sine[513];
+  threadgroup uint swap_with[513];
+  // Counted in registers (identical on every lane), stored at the end.
+  ulong iteration_count = 0;
+  ulong rotation_count = 0;
   d += size_t(batch) * n;
   e += size_t(batch) * n;
   z += size_t(batch) * n * n;
@@ -171,7 +178,7 @@ kernel void eigen_ql_staged(
         ++m;
       }
       if (m == l) break;
-      if (lane == 0) statistics->x++;
+      ++iteration_count;
 
       const float ratio =
           (local_d[l + 1] - local_d[l]) / (2.0f * local_e[l]);
@@ -183,7 +190,7 @@ kernel void eigen_ql_staged(
       bool completed = false;
       int update_start = int(l) + 1;
       for (int i = int(m) - 1; i >= int(l); --i) {
-        if (lane == 0) statistics->y += 1;
+        ++rotation_count;
         const float f = sine * local_e[i];
         const float b = cosine * local_e[i];
         const float radius = sqrt(f * f + g * g);
@@ -204,13 +211,27 @@ kernel void eigen_ql_staged(
         if (lane == 0)
           diagonal_update[i + 1] = old_diagonal + shift;
         g = cosine * rotation - b;
+        if (lane == 0) {
+          rotation_cosine[i] = cosine;
+          rotation_sine[i] = sine;
+        }
+      }
+      // Apply rotations m-1 .. stop to columns stop .. m of z, one row per
+      // lane, carrying the updated column in a register. A sweep that ended
+      // at radius == 0 (index update_start - 1) applies no rotation there.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int stop = completed ? update_start : int(l);
+      if (stop < int(m)) {
         for (uint row = lane; row < n; row += thread_count) {
-          const float left = z[row + size_t(i) * n];
-          const float right = z[row + size_t(i + 1) * n];
-          z[row + size_t(i + 1) * n] =
-              sine * left + cosine * right;
-          z[row + size_t(i) * n] =
-              cosine * left - sine * right;
+          float carry = z[row + size_t(m) * n];
+          for (int i = int(m) - 1; i >= stop; --i) {
+            const float left = z[row + size_t(i) * n];
+            const float cosine_i = rotation_cosine[i];
+            const float sine_i = rotation_sine[i];
+            z[row + size_t(i + 1) * n] = sine_i * left + cosine_i * carry;
+            carry = cosine_i * left - sine_i * carry;
+          }
+          z[row + size_t(stop) * n] = carry;
         }
       }
       threadgroup_barrier(mem_flags::mem_device);
@@ -232,24 +253,35 @@ kernel void eigen_ql_staged(
     if (lane == 0 && iteration > params.max_iterations)
       *error = int(l) + 1;
     threadgroup_barrier(mem_flags::mem_device);
-    if (*error != 0) return;
+    if (*error != 0) {
+      if (lane == 0) *statistics = ulong2(iteration_count, rotation_count);
+      return;
+    }
   }
 
   if (lane == 0) {
+    *statistics = ulong2(iteration_count, rotation_count);
+    // Selection sort of the eigenvalues; record the column swaps so that
+    // all lanes can apply them to their rows of z.
     for (uint i = 0; i + 1 < n; ++i) {
       uint minimum = i;
       for (uint j = i + 1; j < n; ++j) {
         if (local_d[j] < local_d[minimum]) minimum = j;
       }
-      if (minimum == i) continue;
+      swap_with[i] = minimum;
       const float value = local_d[i];
       local_d[i] = local_d[minimum];
       local_d[minimum] = value;
-      for (uint row = 0; row < n; ++row) {
-        const float column = z[row + size_t(i) * n];
-        z[row + size_t(i) * n] = z[row + size_t(minimum) * n];
-        z[row + size_t(minimum) * n] = column;
-      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint row = lane; row < n; row += thread_count) {
+    for (uint i = 0; i + 1 < n; ++i) {
+      const uint other = swap_with[i];
+      if (other == i) continue;
+      const float column = z[row + size_t(i) * n];
+      z[row + size_t(i) * n] = z[row + size_t(other) * n];
+      z[row + size_t(other) * n] = column;
     }
   }
   threadgroup_barrier(mem_flags::mem_device);

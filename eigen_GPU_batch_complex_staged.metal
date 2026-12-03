@@ -1,9 +1,37 @@
 #include <metal_stdlib>
 using namespace metal;
+
+// Staged complex Hermitian solver: Householder tridiagonalization to a real
+// tridiagonal matrix (with recorded phases), real QL (eigen_ql_staged), then
+// back transformation of the real eigenvectors.
+
 struct params_t { uint nm; uint n; };
 inline float2 mul2(float2 a,float2 b){return float2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
 inline float2 conj2(float2 a){return float2(a.x,-a.y);}
 
+constant uint COMPLEX_STAGED_THREADS = 256;
+constant uint COMPLEX_STAGED_MAX_N = 512;
+
+inline float reduce_sum(threadgroup float *reduction, uint lane, float value)
+{
+  reduction[lane] = value;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = COMPLEX_STAGED_THREADS / 2; stride != 0; stride >>= 1) {
+    if (lane < stride) reduction[lane] += reduction[lane + stride];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float total = reduction[0];
+  // Every lane must read the total before the next reduction overwrites it.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return total;
+}
+
+// Reduces columns n-1 .. 1 of the upper triangle, right to left. For column
+// col, the reflector H = I - beta u u^H (beta real, length col) maps
+// a(0:col-1, col) to alpha e_{col-1}, alpha = -|x| x_{col-1}/|x_{col-1}|.
+// The leading col x col block is updated as A -= u w^H + w u^H with
+// p = beta A u and w = p - (beta/2) Re(u^H p) u. e(col-1) = |alpha|; the
+// phases alpha/|alpha| are recorded for the back transformation.
 kernel void eigen_complex_householder_staged(
     device float2 *a [[buffer(0)]],
     device float *d [[buffer(1)]],
@@ -11,165 +39,173 @@ kernel void eigen_complex_householder_staged(
     device float2 *reflectors [[buffer(3)]],
     device float *betas [[buffer(4)]],
     device float2 *alphas [[buffer(5)]],
-    device float2 *work [[buffer(6)]],
-    constant params_t &params [[buffer(7)]],
-    uint lane [[thread_position_in_threadgroup]],
-    uint batch [[threadgroup_position_in_grid]])
-{
-  constexpr uint THREADS=256;
-  const uint n=params.n,nm=params.nm;
-  a+=size_t(batch)*nm*n;
-  d+=size_t(batch)*n;
-  e+=size_t(batch)*n;
-  reflectors+=size_t(batch)*n*n;
-  betas+=size_t(batch)*n;
-  alphas+=size_t(batch)*n;
-  work+=size_t(batch)*n*n;
-  threadgroup float reduction[THREADS];
-  threadgroup float real_state[1];
-  threadgroup float2 complex_state[1];
-  for(uint i=lane;i<n;i+=THREADS)a[i+size_t(i)*nm].y=0;
-  threadgroup_barrier(mem_flags::mem_device);
-  for(int col=int(n)-1;col>=1;--col){
-    const uint len=uint(col);
-    device float2 *u=reflectors+size_t(col-1)*n;
-    float norm2=0;
-    for(uint r=lane;r<len;r+=THREADS){u[r]=a[r+size_t(col)*nm];norm2+=dot(u[r],u[r]);}
-    reduction[lane]=norm2;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for(uint stride=THREADS/2;stride;stride>>=1){
-      if(lane<stride)reduction[lane]+=reduction[lane+stride];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if(lane==0){
-      const float last=length(u[len-1]);
-      const float norm=sqrt(reduction[0]);
-      // A column that is already zero needs no reflector; record a unit
-      // phase so the back transformation does not divide 0 by 0.
-      complex_state[0]=norm==0?float2(1,0):
-          (last==0?float2(1,0):u[len-1]/last)*(-norm);
-      real_state[0]=norm;
-      e[col-1]=norm;
-      alphas[col-1]=complex_state[0];
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    norm2=reduction[0];
-    // All lanes must read reduction[0] before the next column rewrites it.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(norm2==0){betas[col-1]=0;continue;}
-    if(lane==0)u[len-1]-=complex_state[0];
-    threadgroup_barrier(mem_flags::mem_device);
-    float u2=0;
-    for(uint r=lane;r<len;r+=THREADS)u2+=dot(u[r],u[r]);
-    reduction[lane]=u2;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for(uint stride=THREADS/2;stride;stride>>=1){
-      if(lane<stride)reduction[lane]+=reduction[lane+stride];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if(lane==0){real_state[0]=2.0f/reduction[0];betas[col-1]=real_state[0];}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float beta=real_state[0];
-    for(uint r=lane;r<len;r+=THREADS)
-      for(uint c=0;c<len;++c) {
-        float2 x=a[min(r,c)+size_t(max(r,c))*nm];
-        work[r+size_t(c)*n]=r<=c?x:conj2(x);
-      }
-    threadgroup_barrier(mem_flags::mem_device);
-    for(uint c=lane;c<len;c+=THREADS){
-      float2 projection=0;
-      for(uint r=0;r<len;++r)
-        projection+=mul2(conj2(u[r]),work[r+size_t(c)*n]);
-      for(uint r=0;r<len;++r)
-        work[r+size_t(c)*n]-=mul2(projection*beta,u[r]);
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    for(uint r=lane;r<len;r+=THREADS){
-      float2 projection=0;
-      for(uint c=0;c<len;++c)
-        projection+=mul2(work[r+size_t(c)*n],u[c]);
-      for(uint c=0;c<len;++c)
-        work[r+size_t(c)*n]-=mul2(projection,conj2(u[c]))*beta;
-    }
-    // Every row of work must be updated before any lane copies it back,
-    // and the copy must finish before the next column reads a.
-    threadgroup_barrier(mem_flags::mem_device);
-    for(uint r=lane;r<len;r+=THREADS)
-      for(uint c=r;c<len;++c)
-        a[r+size_t(c)*nm]=work[r+size_t(c)*n];
-    threadgroup_barrier(mem_flags::mem_device);
-  }
-  threadgroup_barrier(mem_flags::mem_device);
-  for(uint i=lane;i<n;i+=THREADS)d[i]=a[i+size_t(i)*nm].x;
-  if(lane==0)e[n-1]=0;
-}
-
-kernel void eigen_complex_prepare_staged(
-    device const float *real_z [[buffer(0)]],
-    device float2 *complex_z [[buffer(1)]],
-    constant params_t &params [[buffer(2)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint2 position [[thread_position_in_grid]])
-{
-  const size_t count=size_t(params.n)*params.n;
-  const uint index=position.x;
-  if(index>=count)return;
-  const uint batch=group.y;
-  complex_z[size_t(batch)*count+index]=
-      float2(real_z[size_t(batch)*count+index],0);
-}
-
-kernel void eigen_complex_backtransform_staged(
-    device const float2 *reflectors [[buffer(0)]],
-    device const float *betas [[buffer(1)]],
-    device const float2 *real_z [[buffer(2)]],
-    device const float2 *alphas [[buffer(3)]],
-    device float2 *q [[buffer(4)]],
-    device float2 *result [[buffer(5)]],
     constant params_t &params [[buffer(6)]],
     uint lane [[thread_position_in_threadgroup]],
     uint batch [[threadgroup_position_in_grid]])
 {
-  const uint n=params.n;
-  reflectors+=size_t(batch)*n*n;
-  betas+=size_t(batch)*n;
-  real_z+=size_t(batch)*n*n;
-  alphas+=size_t(batch)*n;
-  q+=size_t(batch)*n*n;
-  result+=size_t(batch)*n*n;
-  for(uint index=lane;index<n*n;index+=256)
-    q[index]=(index%n==index/n)?float2(1,0):float2(0,0);
+  constexpr uint THREADS = COMPLEX_STAGED_THREADS;
+  const uint n = params.n, nm = params.nm;
+  a += size_t(batch) * nm * n;
+  d += size_t(batch) * n;
+  e += size_t(batch) * n;
+  reflectors += size_t(batch) * n * n;
+  betas += size_t(batch) * n;
+  alphas += size_t(batch) * n;
+  threadgroup float reduction[THREADS];
+  threadgroup float2 u[COMPLEX_STAGED_MAX_N];
+  threadgroup float2 w[COMPLEX_STAGED_MAX_N];
+
+  for (uint i = lane; i < n; i += THREADS) a[i + size_t(i) * nm].y = 0.0f;
   threadgroup_barrier(mem_flags::mem_device);
-  for(int col=int(n)-1;col>=1;--col){
-    for(uint row=lane;row<n;row+=256){
-      float2 projection=0;
-      for(int k=0;k<col;++k)
-        projection+=mul2(q[row+size_t(k)*n],
-            reflectors[k+size_t(col-1)*n]);
-      for(int c=0;c<col;++c)
-        q[row+size_t(c)*n]-=mul2(projection,
-            conj2(reflectors[c+size_t(col-1)*n]))*betas[col-1];
+
+  for (uint col = n - 1; col >= 1; --col) {
+    const uint len = col;
+    device float2 *stored = reflectors + size_t(col - 1) * n;
+    float local = 0.0f;
+    for (uint r = lane; r < len; r += THREADS) {
+      const float2 x = a[r + size_t(col) * nm];
+      u[r] = x;
+      local += dot(x, x);
+    }
+    const float norm2 = reduce_sum(reduction, lane, local);
+    if (lane == 0) {
+      const float norm = sqrt(norm2);
+      const float last = length(u[len - 1]);
+      // An already-zero column needs no reflector; record a unit phase.
+      const float2 alpha = norm == 0.0f ? float2(1.0f, 0.0f)
+          : (last == 0.0f ? float2(1.0f, 0.0f) : u[len - 1] / last) * -norm;
+      e[col - 1] = norm;
+      alphas[col - 1] = alpha;
+      if (norm != 0.0f) u[len - 1] -= alpha;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (norm2 == 0.0f) {  // uniform: every lane read the same total
+      if (lane == 0) betas[col - 1] = 0.0f;
+      for (uint r = lane; r < len; r += THREADS) stored[r] = float2(0.0f);
+      continue;
+    }
+
+    local = 0.0f;
+    for (uint r = lane; r < len; r += THREADS) {
+      local += dot(u[r], u[r]);
+      stored[r] = u[r];
+    }
+    const float beta = 2.0f / reduce_sum(reduction, lane, local);
+    if (lane == 0) betas[col - 1] = beta;
+
+    // w = p = beta A u over the leading len x len Hermitian block.
+    for (uint i = lane; i < len; i += THREADS) {
+      float2 sum = 0.0f;
+      for (uint j = 0; j < len; ++j) {
+        const float2 aij = i <= j ? a[i + size_t(j) * nm]
+                                  : conj2(a[j + size_t(i) * nm]);
+        sum += mul2(aij, u[j]);
+      }
+      w[i] = beta * sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Re(u^H p) = sum of dot(u_i, p_i).
+    local = 0.0f;
+    for (uint i = lane; i < len; i += THREADS) local += dot(u[i], w[i]);
+    const float correction = 0.5f * beta * reduce_sum(reduction, lane, local);
+    for (uint i = lane; i < len; i += THREADS) w[i] -= correction * u[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Upper triangle of A -= u w^H + w u^H; the diagonal stays real.
+    for (uint i = lane; i < len; i += THREADS) {
+      const float2 ui = u[i], wi = w[i];
+      a[i + size_t(i) * nm].x -= 2.0f * dot(ui, wi);
+      for (uint j = i + 1; j < len; ++j) {
+        a[i + size_t(j) * nm] -=
+            mul2(ui, conj2(w[j])) + mul2(wi, conj2(u[j]));
+      }
     }
     threadgroup_barrier(mem_flags::mem_device);
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if(lane==0){
-    for(int col=0;col<int(n);++col){
-      float2 phase=float2(1,0);
-      for(int i=0;i<col;++i){
-        float2 alpha=alphas[i];
-        phase=mul2(phase,conj2(alpha/length(alpha)));
-      }
-      for(int row=0;row<int(n);++row)
-        q[row+size_t(col)*n]=mul2(q[row+size_t(col)*n],phase);
+  for (uint i = lane; i < n; i += THREADS) d[i] = a[i + size_t(i) * nm].x;
+  if (lane == 0) e[n - 1] = 0.0f;
+}
+
+// Eigenvectors of A are Q D Z: Z the real (sorted) tridiagonal eigenvectors,
+// D = diag(phase_i) with phase_i = prod_{k<i} conj(alpha_k/|alpha_k|), and
+// Q = H_{n-1} ... H_1. Starting from Y = D Z, the reflectors are applied
+// directly, H_1 first, without forming Q.
+//
+// Each simdgroup owns one eigenvector column and keeps it in registers for
+// the whole reflector sequence: lane l holds rows l, l+32, ... (N <= 512,
+// simdgroup width 32). Columns are independent, so the grid is
+// (ceil(n / simdgroups per threadgroup), L) and no barrier is needed after
+// the phases.
+constant uint BACKTRANSFORM_SIMD_WIDTH = 32;
+constant uint BACKTRANSFORM_ROWS_PER_LANE =
+    COMPLEX_STAGED_MAX_N / BACKTRANSFORM_SIMD_WIDTH;
+
+kernel void eigen_complex_backtransform_staged(
+    device const float2 *reflectors [[buffer(0)]],
+    device const float *betas [[buffer(1)]],
+    device const float *real_z [[buffer(2)]],
+    device const float2 *alphas [[buffer(3)]],
+    device float2 *result [[buffer(4)]],
+    constant params_t &params [[buffer(5)]],
+    uint2 position [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]])
+{
+  const uint n = params.n;
+  const uint lane = position.x;
+  const uint batch = group.y;
+  reflectors += size_t(batch) * n * n;
+  betas += size_t(batch) * n;
+  real_z += size_t(batch) * n * n;
+  alphas += size_t(batch) * n;
+  result += size_t(batch) * n * n;
+  threadgroup float2 phase[COMPLEX_STAGED_MAX_N];
+
+  if (lane == 0) {
+    float2 running = float2(1.0f, 0.0f);
+    phase[0] = running;
+    for (uint i = 1; i < n; ++i) {
+      const float2 alpha = alphas[i - 1];
+      running = mul2(running, conj2(alpha / length(alpha)));
+      phase[i] = running;
     }
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  for(uint eig=lane;eig<n;eig+=256)
-    for(uint row=0;row<n;++row){
-      float2 value=0;
-      for(uint col=0;col<n;++col)
-        value+=mul2(q[row+size_t(col)*n],real_z[col+size_t(eig)*n]);
-      result[row+size_t(eig)*n]=value;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint eig = group.x * simd_groups + simd_group;
+  if (eig >= n) return;  // after the only barrier
+  constexpr uint W = BACKTRANSFORM_SIMD_WIDTH;
+  const uint slots = (n + W - 1) / W;
+  float2 y[BACKTRANSFORM_ROWS_PER_LANE];
+#pragma unroll
+  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+    const uint k = simd_lane + W * t;
+    y[t] = (t < slots && k < n) ? phase[k] * real_z[k + size_t(eig) * n]
+                                : float2(0.0f);
+  }
+  for (uint col = 1; col < n; ++col) {
+    const float beta = betas[col - 1];
+    if (beta == 0.0f) continue;  // uniform across the simdgroup
+    device const float2 *u = reflectors + size_t(col - 1) * n;
+    float2 projection = 0.0f;
+#pragma unroll
+    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+      const uint k = simd_lane + W * t;
+      if (t < slots && k < col) projection += mul2(conj2(u[k]), y[t]);
     }
+    projection = beta * simd_sum(projection);
+#pragma unroll
+    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+      const uint k = simd_lane + W * t;
+      if (t < slots && k < col) y[t] -= mul2(u[k], projection);
+    }
+  }
+#pragma unroll
+  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
+    const uint k = simd_lane + W * t;
+    if (t < slots && k < n) result[k + size_t(eig) * n] = y[t];
+  }
 }

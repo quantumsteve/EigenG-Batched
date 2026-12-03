@@ -109,12 +109,14 @@ kernel void eigen_GPU_batch_FP_metal(
           const float c = 1.0f / sqrt(1.0f + t * t);
           const float s = t * c;
 
+          // Every lane has read a_pp, a_qq and a_pq above; lane 0 may only
+          // overwrite them after that. The k loop below does not touch them.
+          threadgroup_barrier(mem_flags::mem_none);
           if (lane == 0) {
             a[p + size_t(p) * nm] = c * c * app - 2.0f * s * c * apq + s * s * aqq;
             a[q + size_t(q) * nm] = s * s * app + 2.0f * s * c * apq + c * c * aqq;
             a[p + size_t(q) * nm] = 0.0f;
           }
-          threadgroup_barrier(mem_flags::mem_device);
 
           for (uint k = lane; k < n; k += METAL_THREADS) {
             if (k != p && k != q) {
