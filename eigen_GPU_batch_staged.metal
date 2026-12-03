@@ -659,7 +659,8 @@ kernel void eigen_ql_staged(
 // reductions. Each threadgroup first computes beta and G of every block
 // into threadgroup memory. Then each simdgroup owns J columns of z, kept in
 // registers for the whole sequence (lane l holds rows l, l+32, ...), and
-// each reflector element loaded serves all J of them. J is 8 for
+// each reflector element loaded serves all J of them. A block touches rows
+// > 4b only, so earlier row slots are skipped. J is 8 for
 // 64 < n <= 256 and 4 otherwise (more registers spill at n > 256; fewer
 // columns per threadgroup measured faster at n <= 64); the host's
 // backtransform_group_count mirrors this. The grid is
@@ -725,6 +726,7 @@ inline void backtransform_columns(device const float *reflectors,
     for (uint j = 0; j < J; ++j) s[j] = 0.0f;
 #pragma unroll
     for (uint t = 0; t < S; ++t) {
+      if (W * t + W <= k0 + 1) continue;  // rows <= k0: zero (uniform)
       const float4 v =
           backtransform_load(reflectors, nm, n, k0, simd_lane + W * t);
 #pragma unroll
@@ -745,6 +747,7 @@ inline void backtransform_columns(device const float *reflectors,
     }
 #pragma unroll
     for (uint t = 0; t < S; ++t) {
+      if (W * t + W <= k0 + 1) continue;  // rows <= k0: zero (uniform)
       const float4 v =
           backtransform_load(reflectors, nm, n, k0, simd_lane + W * t);
 #pragma unroll
