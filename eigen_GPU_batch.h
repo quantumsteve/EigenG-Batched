@@ -71,6 +71,11 @@ eigen_GPU_batch_wait(gpuJob_t job);
 
 #if defined(EIGENG_METAL_PROBES)
 int
+eigen_GPU_batch_complex_reflector_probe(
+    const int nm, const int n, gpuFloatComplex *a, float *d, float *e,
+    gpuFloatComplex *reflectors, float *betas);
+
+int
 eigen_GPU_batch_householder_probe(const int nm, const int n, float * a,
                                   float * d, float * e);
 

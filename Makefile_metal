@@ -26,6 +26,9 @@ eigen_GPU_batch_staged.air: eigen_GPU_batch_staged.metal
 eigen_GPU_batch_complex.air: eigen_GPU_batch_complex.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
+eigen_GPU_batch_complex_probe.air: eigen_GPU_batch_complex_probe.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
 eigen_GPU_batch_householder_probe.air: eigen_GPU_batch_householder_probe.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
@@ -35,10 +38,11 @@ eigen_GPU_batch_ql_probe.air: eigen_GPU_batch_ql_probe.metal
 eigen_GPU_batch_backtransform_probe.air: eigen_GPU_batch_backtransform_probe.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
-$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_complex.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
+$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_complex.air eigen_GPU_batch_complex_probe.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
 	$(XCRUN) metallib eigen_GPU_batch_metal.air \
 		eigen_GPU_batch_staged.air \
 		eigen_GPU_batch_complex.air \
+		eigen_GPU_batch_complex_probe.air \
 		eigen_GPU_batch_householder_probe.air \
 		eigen_GPU_batch_ql_probe.air \
 		eigen_GPU_batch_backtransform_probe.air -o $@
@@ -51,6 +55,15 @@ eigen_householder_probe: eigen_householder_probe.o $(LIB) $(METALLIB)
 
 eigen_householder_probe.o: eigen_householder_probe.cpp eigen_GPU_batch.h
 	$(CXX) $(CXXFLAGS) -DEIGENG_METAL_PROBES -c -o $@ $<
+
+complex_reflector_probe: complex_reflector_probe.o $(LIB) $(METALLIB)
+	$(CXX) -o $@ complex_reflector_probe.o -L. -leigenGbatch-metal $(LDFLAGS)
+
+complex_reflector_probe.o: complex_reflector_probe.cpp eigen_GPU_batch.h
+	$(CXX) $(CXXFLAGS) -DEIGENG_METAL_PROBES -c -o $@ $<
+
+reflector-complex: complex_reflector_probe
+	./complex_reflector_probe
 
 a.out-metal: main_metal.o $(LIB) $(METALLIB)
 	$(CXX) -o $@ main_metal.o -L. -leigenGbatch-metal $(LDFLAGS)
@@ -97,18 +110,20 @@ bench-complex: a.out-metal
 tune-jacobi: a.out-metal
 	/usr/bin/time -p ./a.out-metal tune-jacobi
 
-check: test test-staged test-async test-async-pool test-routing probe stress \
+check: test test-staged test-async test-async-pool test-routing probe \
+	reflector-complex stress \
 	test-complex
 
 clean:
 	rm -f a.out-metal main_metal.o eigen_GPU_batch_metal.o \
 		eigen_householder_probe eigen_householder_probe.o \
+		complex_reflector_probe complex_reflector_probe.o \
 		eigen_GPU_batch_metal.air eigen_GPU_batch_householder_probe.air \
 		eigen_GPU_batch_staged.air \
-		eigen_GPU_batch_complex.air \
+		eigen_GPU_batch_complex.air eigen_GPU_batch_complex_probe.air \
 		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
 		$(METALLIB) $(LIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
 	bench-crossover bench-warm bench-complex stress test-complex \
-	tune-jacobi test-routing probe check clean
+	tune-jacobi test-routing probe reflector-complex check clean

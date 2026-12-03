@@ -54,10 +54,13 @@ stress:
 test-complex:
 	make -f $(MAKEFILE) test-complex
 
+reflector-complex:
+	make -f $(MAKEFILE) reflector-complex
+
 bench-complex:
 	make -f $(MAKEFILE) bench-complex
 
 check:
 	make -f $(MAKEFILE) test test-staged test-async test-async-pool \
-		test-routing probe stress test-complex
+		test-routing probe reflector-complex stress test-complex
 

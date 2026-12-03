@@ -28,6 +28,7 @@ static id<MTLDevice> device;
 static id<MTLCommandQueue> command_queue;
 static id<MTLComputePipelineState> pipeline;
 static id<MTLComputePipelineState> complex_pipeline;
+static id<MTLComputePipelineState> complex_reflector_probe_pipeline;
 static id<MTLComputePipelineState> householder_probe_pipeline;
 static id<MTLComputePipelineState> householder_parallel_pipeline;
 static id<MTLComputePipelineState> ql_probe_pipeline;
@@ -188,6 +189,15 @@ void initialize_metal()
       [device newComputePipelineStateWithFunction:complex_function error:&error];
   metal_error = error;
   if (complex_pipeline == nil) return;
+  id<MTLFunction> complex_reflector_function =
+      [library newFunctionWithName:@"eigen_complex_reflector_probe"];
+  if (complex_reflector_function == nil) return;
+  error = nil;
+  complex_reflector_probe_pipeline = [device
+      newComputePipelineStateWithFunction:complex_reflector_function
+                                    error:&error];
+  metal_error = error;
+  if (complex_reflector_probe_pipeline == nil) return;
   id<MTLFunction> probe_function =
       [library newFunctionWithName:@"eigen_householder_probe"];
   if (probe_function == nil) return;
@@ -252,6 +262,7 @@ void initialize_metal()
 bool report_metal_error()
 {
   if (pipeline != nil && complex_pipeline != nil &&
+      complex_reflector_probe_pipeline != nil &&
       householder_probe_pipeline != nil &&
       householder_parallel_pipeline != nil &&
       ql_probe_pipeline != nil && ql_parallel_pipeline != nil &&
@@ -311,6 +322,66 @@ eigen_GPU_batch_householder_probe(const int nm, const int n, float *a,
             static_cast<float *>([diagonal contents]) + n, d);
   std::copy(static_cast<float *>([off_diagonal contents]),
             static_cast<float *>([off_diagonal contents]) + n, e);
+  return 0;
+}
+
+extern "C" int
+eigen_GPU_batch_complex_reflector_probe(
+    const int nm, const int n, gpuFloatComplex *a, float *d, float *e,
+    gpuFloatComplex *reflectors, float *betas)
+{
+  std::call_once(metal_init_flag, initialize_metal);
+  if (report_metal_error()) return 1;
+  struct { uint32_t nm; uint32_t n; } params = {
+      static_cast<uint32_t>(nm), static_cast<uint32_t>(n)};
+  id<MTLBuffer> matrix = [device
+      newBufferWithBytes:a
+                  length:sizeof(gpuFloatComplex) * static_cast<size_t>(nm) * n
+                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> diagonal = [device newBufferWithLength:sizeof(float)*n
+                                             options:MTLResourceStorageModeShared];
+  id<MTLBuffer> off_diagonal = [device newBufferWithLength:sizeof(float)*n
+                                                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> reflector_buffer = [device
+      newBufferWithLength:sizeof(gpuFloatComplex)*static_cast<size_t>(n)*n
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> beta_buffer = [device newBufferWithLength:sizeof(float)*n
+                                                 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> temporary = [device
+      newBufferWithLength:sizeof(gpuFloatComplex)*n
+                  options:MTLResourceStorageModeShared];
+  id<MTLBuffer> parameters = [device newBufferWithBytes:&params
+                                                 length:sizeof(params)
+                                                options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> command = [command_queue commandBuffer];
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  [encoder setComputePipelineState:complex_reflector_probe_pipeline];
+  [encoder setBuffer:matrix offset:0 atIndex:0];
+  [encoder setBuffer:diagonal offset:0 atIndex:1];
+  [encoder setBuffer:off_diagonal offset:0 atIndex:2];
+  [encoder setBuffer:reflector_buffer offset:0 atIndex:3];
+  [encoder setBuffer:beta_buffer offset:0 atIndex:4];
+  [encoder setBuffer:temporary offset:0 atIndex:5];
+  [encoder setBuffer:parameters offset:0 atIndex:6];
+  [encoder dispatchThreadgroups:MTLSizeMake(1,1,1)
+         threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+  [encoder endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if ([command status] == MTLCommandBufferStatusError) return 2;
+  std::copy(static_cast<float*>([diagonal contents]),
+            static_cast<float*>([diagonal contents])+n,d);
+  std::copy(static_cast<float*>([off_diagonal contents]),
+            static_cast<float*>([off_diagonal contents])+n,e);
+  std::copy(static_cast<gpuFloatComplex*>([reflector_buffer contents]),
+            static_cast<gpuFloatComplex*>([reflector_buffer contents])+
+                static_cast<size_t>(n)*n,reflectors);
+  std::copy(static_cast<float*>([beta_buffer contents]),
+            static_cast<float*>([beta_buffer contents])+n,
+            betas);
+  std::copy(static_cast<gpuFloatComplex*>([matrix contents]),
+            static_cast<gpuFloatComplex*>([matrix contents])+
+                static_cast<size_t>(nm)*n,a);
   return 0;
 }
 
