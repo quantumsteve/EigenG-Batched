@@ -14,3 +14,5 @@ devel
 devel/*
 fortran
 .vscode/
+*.air
+*.metallib

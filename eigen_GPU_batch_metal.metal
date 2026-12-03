@@ -75,15 +75,22 @@ kernel void eigen_GPU_batch_FP_metal(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const float scale = max(1.0f, reduction[0]);
-    if (maximum_off_diagonal <= params.tolerance * scale) break;
+    // Both tests are relative to the matrix scale (no absolute floor), so
+    // that matrices with a small norm are still diagonalized.
+    const float scale = reduction[0];
+    const float maximum = maximum_off_diagonal;
+    // Every lane must read reduction[0] before the next sweep rewrites it.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (maximum <= params.tolerance * scale) break;
+    const float diagonal_mean = scale / float(n);
 
     for (uint q = 1; q < n; ++q) {
       for (uint p = 0; p < q; ++p) {
         const float apq = a[p + size_t(q) * nm];
         const float app = a[p + size_t(p) * nm];
         const float aqq = a[q + size_t(q) * nm];
-        const float threshold = params.tolerance * (abs(app) + abs(aqq) + 1.0f);
+        const float threshold =
+            params.tolerance * (abs(app) + abs(aqq) + diagonal_mean);
 
         if (abs(apq) > threshold) {
           const float tau = (aqq - app) / (2.0f * apq);

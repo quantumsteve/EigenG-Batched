@@ -93,8 +93,15 @@ struct staged_job {
   int m;
   float *a;
   float *w;
+  // Set when the pool was exhausted and this job owns a temporary bundle
+  // (buffers points to it); such a bundle is freed rather than released.
+  std::unique_ptr<staged_buffer_bundle> transient;
 };
 
+// Returns a pooled bundle marked in_use, or null when all are in use. Its
+// shape fields are already set to (L, nm, n); its Metal buffers are nil
+// unless the bundle already had exactly that shape. Shape fields of pooled
+// bundles are only written here, under the mutex.
 staged_buffer_bundle *
 acquire_staged_buffers(const int L, const int nm, const int n)
 {
@@ -106,25 +113,36 @@ acquire_staged_buffers(const int L, const int nm, const int n)
       return bundle.get();
     }
   }
+  staged_buffer_bundle *selected = nullptr;
   if (staged_buffer_pool.size() < STAGED_POOL_SIZE) {
-    auto bundle = std::make_unique<staged_buffer_bundle>();
-    bundle->in_use = true;
-    staged_buffer_pool.push_back(std::move(bundle));
-    return staged_buffer_pool.back().get();
-  }
-  for (const auto &bundle : staged_buffer_pool) {
-    if (!bundle->in_use) {
-      bundle->in_use = true;
-      return bundle.get();
+    staged_buffer_pool.push_back(std::make_unique<staged_buffer_bundle>());
+    selected = staged_buffer_pool.back().get();
+  } else {
+    for (const auto &bundle : staged_buffer_pool) {
+      if (!bundle->in_use) {
+        selected = bundle.get();
+        break;
+      }
     }
   }
-  return nullptr;
+  if (selected == nullptr) return nullptr;
+  *selected = staged_buffer_bundle{};
+  selected->in_use = true;
+  selected->L = L;
+  selected->nm = nm;
+  selected->n = n;
+  return selected;
 }
 
 void release_staged_buffers(staged_buffer_bundle *buffers)
 {
   std::lock_guard<std::mutex> lock(staged_job_mutex);
   buffers->in_use = false;
+}
+
+void release_job_buffers(staged_job *job)
+{
+  if (job->transient == nullptr) release_staged_buffers(job->buffers);
 }
 
 struct jacobi_buffer_bundle {
@@ -139,6 +157,7 @@ struct jacobi_buffer_bundle {
 };
 
 static jacobi_buffer_bundle jacobi_buffers;
+static std::mutex jacobi_mutex;
 
 void initialize_metal()
 {
@@ -650,11 +669,12 @@ eigen_GPU_batch_backtransform_parallel_probe(const int nm, const int n,
 
 static staged_job *
 submit_staged_job(const int L, const int nm, const int n,
-                  const int m, float *a, float *w, const bool profile)
+                  const int m, float *a, float *w, const bool profile,
+                  const bool allow_transient)
 {
   std::call_once(metal_init_flag, initialize_metal);
   if (report_metal_error()) return nullptr;
-  if (L < 1 || nm < n || n < 3 || m < 1 || m > n || a == nullptr ||
+  if (L < 1 || nm < n || n < 2 || m < 1 || m > n || a == nullptr ||
       w == nullptr || n > 512) return nullptr;
 
   struct {
@@ -670,16 +690,21 @@ submit_staged_job(const int L, const int nm, const int n,
   const size_t matrix_count = static_cast<size_t>(L) * nm * n;
   const size_t vector_count = static_cast<size_t>(L) * n * n;
   const size_t diagonal_count = static_cast<size_t>(L) * n;
-  staged_buffer_bundle *buffers = acquire_staged_buffers(L, nm, n);
-  if (buffers == nullptr) return nullptr;
-  const bool reuse = buffers->L == L && buffers->nm == nm &&
-                     buffers->n == n && buffers->matrix != nil;
-  if (!reuse) {
-    *buffers = staged_buffer_bundle{};
-    buffers->in_use = true;
-    buffers->L = L;
-    buffers->nm = nm;
-    buffers->n = n;
+  std::unique_ptr<staged_job> job(new staged_job{
+      nil, acquire_staged_buffers(L, nm, n), L, nm, n, m, a, w, nullptr});
+  if (job->buffers == nullptr) {
+    // Pool exhausted. Asynchronous callers get null (documented); a
+    // synchronous call uses a temporary bundle instead of failing.
+    if (!allow_transient) return nullptr;
+    job->transient = std::make_unique<staged_buffer_bundle>();
+    job->transient->in_use = true;
+    job->transient->L = L;
+    job->transient->nm = nm;
+    job->transient->n = n;
+    job->buffers = job->transient.get();
+  }
+  staged_buffer_bundle *buffers = job->buffers;
+  if (buffers->matrix == nil) {
     buffers->matrix = [device
         newBufferWithLength:sizeof(float) * matrix_count
                    options:MTLResourceStorageModeShared];
@@ -717,7 +742,8 @@ submit_staged_job(const int L, const int nm, const int n,
       vectors == nil || ql_errors == nil || ql_statistics == nil ||
       matrix_parameters == nil ||
       ql_parameters == nil) {
-    release_staged_buffers(buffers);
+    buffers->matrix = nil;  // force reallocation by the next user
+    release_job_buffers(job.get());
     return nullptr;
   }
   std::copy(a, a + matrix_count,
@@ -765,8 +791,6 @@ submit_staged_job(const int L, const int nm, const int n,
   };
 
   if (profile) {
-    staged_job *profile_job = new staged_job{
-        nil, buffers, L, nm, n, m, a, w};
     id<MTLCommandBuffer> householder_command = [command_queue commandBuffer];
     encode_householder(householder_command);
     const auto householder_start = std::chrono::steady_clock::now();
@@ -800,8 +824,8 @@ submit_staged_job(const int L, const int nm, const int n,
         std::chrono::duration<double>(
             std::chrono::steady_clock::now() -
             backtransform_start).count());
-    profile_job->command = backtransform_command;
-    return profile_job;
+    job->command = backtransform_command;
+    return job.release();
   }
 
   id<MTLCommandBuffer> command = [command_queue commandBuffer];
@@ -809,7 +833,8 @@ submit_staged_job(const int L, const int nm, const int n,
   encode_ql(command);
   encode_backtransform(command);
   [command commit];
-  return new staged_job{command, buffers, L, nm, n, m, a, w};
+  job->command = command;
+  return job.release();
 }
 
 extern "C" int
@@ -819,7 +844,7 @@ eigen_GPU_batch_wait(gpuJob_t opaque_job)
   std::unique_ptr<staged_job> job(static_cast<staged_job *>(opaque_job));
   [job->command waitUntilCompleted];
   if ([job->command status] == MTLCommandBufferStatusError) {
-    release_staged_buffers(job->buffers);
+    release_job_buffers(job.get());
     return 4;
   }
 
@@ -827,7 +852,7 @@ eigen_GPU_batch_wait(gpuJob_t opaque_job)
       [job->buffers->ql_errors contents]);
   for (int batch = 0; batch < job->L; ++batch) {
     if (errors[batch] != 0) {
-      release_staged_buffers(job->buffers);
+      release_job_buffers(job.get());
       return errors[batch];
     }
   }
@@ -847,7 +872,7 @@ eigen_GPU_batch_wait(gpuJob_t opaque_job)
       }
     }
   }
-  release_staged_buffers(job->buffers);
+  release_job_buffers(job.get());
   return 0;
 }
 
@@ -856,15 +881,19 @@ eigen_GPU_batch_FP_staged_async(const int L, const int nm, const int n,
                                 const int m, float *a, float *w)
 {
   return submit_staged_job(L, nm, n, m, a, w,
-                           std::getenv("EIGENG_METAL_PROFILE") != nullptr);
+                           std::getenv("EIGENG_METAL_PROFILE") != nullptr,
+                           false);
 }
 
 extern "C" int
 eigen_GPU_batch_FP_staged(const int L, const int nm, const int n,
                           const int m, float *a, float *w)
 {
-  return eigen_GPU_batch_wait(
-      eigen_GPU_batch_FP_staged_async(L, nm, n, m, a, w));
+  // A synchronous call uses a temporary buffer bundle rather than failing
+  // when asynchronous jobs hold the whole pool.
+  return eigen_GPU_batch_wait(submit_staged_job(
+      L, nm, n, m, a, w, std::getenv("EIGENG_METAL_PROFILE") != nullptr,
+      true));
 }
 
 extern "C" void
@@ -966,18 +995,22 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
 
     std::vector<float> lapack_workspace(
         static_cast<size_t>(std::max(1, static_cast<int>(workspace_size))));
+    // ssyev writes all n eigenvalues; w holds only m per matrix.
+    std::vector<float> eigenvalues(static_cast<size_t>(n));
     for (int batch = 0; batch < L; ++batch) {
       int lapack_workspace_size =
           static_cast<int>(lapack_workspace.size());
       info = 0;
       ssyev_(&jobz, &uplo, &order,
              a + static_cast<size_t>(batch) * nm * n, &leading_dimension,
-             w + static_cast<size_t>(batch) * m, lapack_workspace.data(),
+             eigenvalues.data(), lapack_workspace.data(),
              &lapack_workspace_size, &info);
       if (info != 0) {
         std::fprintf(stderr, "EigenG Accelerate error: solve %d\n", info);
         return;
       }
+      std::copy(eigenvalues.begin(), eigenvalues.begin() + m,
+                w + static_cast<size_t>(batch) * m);
     }
     return;
   }
@@ -999,6 +1032,7 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
       jacobi_sweeps("EIGENG_METAL_REAL_SWEEPS"),
       jacobi_tolerance("EIGENG_METAL_REAL_TOL", 8.0f)
   };
+  std::lock_guard<std::mutex> jacobi_lock(jacobi_mutex);
   const bool reuse = jacobi_buffers.L == L && jacobi_buffers.nm == nm &&
                      jacobi_buffers.n == n && jacobi_buffers.m == m &&
                      jacobi_buffers.matrix != nil;
@@ -1025,10 +1059,13 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
   id<MTLBuffer> eigenvalue_buffer = jacobi_buffers.eigenvalues;
   id<MTLBuffer> vector_buffer = jacobi_buffers.workspace;
   id<MTLBuffer> parameter_buffer = jacobi_buffers.parameters;
-  if (matrix_buffer == nil || eigenvalue_buffer == nil || vector_buffer == nil) {
+  if (matrix_buffer == nil || eigenvalue_buffer == nil ||
+      vector_buffer == nil || parameter_buffer == nil) {
+    jacobi_buffers = {};
     std::fprintf(stderr, "EigenG Metal error: could not allocate GPU buffers\n");
     return;
   }
+  std::memcpy([parameter_buffer contents], &params, sizeof(params));
 
   std::copy(a, a + matrix_size / sizeof(float),
             static_cast<float *>([matrix_buffer contents]));
@@ -1176,6 +1213,8 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
 extern "C" int
 eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
                           gpuFloatComplex*a,float*w) {
+  if (L < 1 || nm < n || n < 1 || m < 1 || m > n || a == nullptr ||
+      w == nullptr || n > 512) return 5;
   std::call_once(metal_init_flag,initialize_metal);
   if(report_metal_error())return 1;
   struct {uint32_t nm;uint32_t n;} params={

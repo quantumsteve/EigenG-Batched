@@ -44,13 +44,18 @@ kernel void eigen_complex_householder_staged(
     if(lane==0){
       const float last=length(u[len-1]);
       const float norm=sqrt(reduction[0]);
-      complex_state[0]=(last==0?float2(1,0):u[len-1]/last)*(-norm);
+      // A column that is already zero needs no reflector; record a unit
+      // phase so the back transformation does not divide 0 by 0.
+      complex_state[0]=norm==0?float2(1,0):
+          (last==0?float2(1,0):u[len-1]/last)*(-norm);
       real_state[0]=norm;
       e[col-1]=norm;
       alphas[col-1]=complex_state[0];
     }
     threadgroup_barrier(mem_flags::mem_device);
     norm2=reduction[0];
+    // All lanes must read reduction[0] before the next column rewrites it.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if(norm2==0){betas[col-1]=0;continue;}
     if(lane==0)u[len-1]-=complex_state[0];
     threadgroup_barrier(mem_flags::mem_device);
@@ -86,9 +91,13 @@ kernel void eigen_complex_householder_staged(
       for(uint c=0;c<len;++c)
         work[r+size_t(c)*n]-=mul2(projection,conj2(u[c]))*beta;
     }
-    for(uint r=0;r<len;++r)
+    // Every row of work must be updated before any lane copies it back,
+    // and the copy must finish before the next column reads a.
+    threadgroup_barrier(mem_flags::mem_device);
+    for(uint r=lane;r<len;r+=THREADS)
       for(uint c=r;c<len;++c)
         a[r+size_t(c)*nm]=work[r+size_t(c)*n];
+    threadgroup_barrier(mem_flags::mem_device);
   }
   threadgroup_barrier(mem_flags::mem_device);
   for(uint i=lane;i<n;i+=THREADS)d[i]=a[i+size_t(i)*nm].x;

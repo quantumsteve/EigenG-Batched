@@ -74,7 +74,13 @@ kernel void eigen_GPU_batch_CP_metal(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (maximum <= params.tolerance * max(1.0f, reduction[0])) break;
+    // Relative to the matrix scale (no absolute floor); see the real kernel.
+    const float scale = reduction[0];
+    const float maximum_off_diagonal = maximum;
+    // Every lane must read the reductions before the next sweep rewrites them.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (maximum_off_diagonal <= params.tolerance * scale) break;
+    const float diagonal_mean = scale / float(n);
 
     for (uint q = 1; q < n; ++q) {
       for (uint p = 0; p < q; ++p) {
@@ -83,7 +89,7 @@ kernel void eigen_GPU_batch_CP_metal(
         const float app = a[p + size_t(p) * nm].x;
         const float aqq = a[q + size_t(q) * nm].x;
         if (magnitude <= params.tolerance *
-            (abs(app) + abs(aqq) + 1.0f)) continue;
+            (abs(app) + abs(aqq) + diagonal_mean)) continue;
 
         const float2 phase = cscale(apq, 1.0f / magnitude);
         const float tau = (aqq - app) / (2.0f * magnitude);

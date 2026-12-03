@@ -838,8 +838,278 @@ static int run_async_pool_test()
   return 0;
 }
 
+// Regression tests for specific bugs. Each case prints PASS/FAIL; the
+// return value is the number of failing cases.
+static std::vector<float> random_symmetric(std::mt19937 &generator, int batch,
+                                           int nm, int n, float scale)
+{
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  std::vector<float> a(static_cast<size_t>(batch) * nm * n, 0.0f);
+  for (int id = 0; id < batch; ++id) {
+    const size_t offset = static_cast<size_t>(id) * nm * n;
+    for (int col = 0; col < n; ++col) {
+      for (int row = 0; row <= col; ++row) {
+        const float value = scale * distribution(generator);
+        a[offset + row + static_cast<size_t>(col) * nm] = value;
+        a[offset + col + static_cast<size_t>(row) * nm] = value;
+      }
+    }
+  }
+  return a;
+}
+
+static float max_abs(const std::vector<float> &a, size_t offset, size_t count)
+{
+  float maximum = 0.0f;
+  for (size_t i = 0; i < count; ++i)
+    maximum = std::max(maximum, std::abs(a[offset + i]));
+  return maximum;
+}
+
+// Checks every matrix of a real batch: finite results, ascending eigenvalues,
+// residual and orthogonality relative to max|a_ij| of the original.
+static bool check_real_batch(const std::vector<float> &original,
+                             const std::vector<float> &vectors,
+                             const std::vector<float> &values,
+                             int batch, int nm, int n, int m)
+{
+  const float epsilon = std::numeric_limits<float>::epsilon();
+  for (int id = 0; id < batch; ++id) {
+    const size_t offset = static_cast<size_t>(id) * nm * n;
+    const float norm = max_abs(original, offset, static_cast<size_t>(nm) * n);
+    float residual_max = 0.0f;
+    float orthogonality_max = 0.0f;
+    for (int col = 0; col < m; ++col) {
+      const float lambda = values[static_cast<size_t>(id) * m + col];
+      if (!std::isfinite(lambda)) return false;
+      if (col > 0 && lambda < values[static_cast<size_t>(id) * m + col - 1])
+        return false;
+      for (int row = 0; row < n; ++row) {
+        float actual = 0.0f;
+        for (int k = 0; k < n; ++k)
+          actual += original[offset + row + static_cast<size_t>(k) * nm] *
+                    vectors[offset + k + static_cast<size_t>(col) * nm];
+        const float v = vectors[offset + row + static_cast<size_t>(col) * nm];
+        if (!std::isfinite(v)) return false;
+        residual_max = std::max(residual_max, std::abs(actual - lambda * v));
+      }
+      for (int other = 0; other <= col; ++other) {
+        float dot = 0.0f;
+        for (int k = 0; k < n; ++k)
+          dot += vectors[offset + k + static_cast<size_t>(col) * nm] *
+                 vectors[offset + k + static_cast<size_t>(other) * nm];
+        orthogonality_max = std::max(
+            orthogonality_max, std::abs(dot - (other == col ? 1.0f : 0.0f)));
+      }
+    }
+    if (residual_max > 64.0f * n * epsilon * norm ||
+        orthogonality_max > 64.0f * n * epsilon) {
+      std::printf("    matrix %d: residual/|A| = %g, orthogonality = %g\n",
+                  id, norm > 0 ? residual_max / norm : residual_max,
+                  orthogonality_max);
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool check_complex_batch(const std::vector<complex> &original,
+                                const std::vector<complex> &vectors,
+                                const std::vector<float> &values,
+                                int batch, int nm, int n)
+{
+  const float epsilon = std::numeric_limits<float>::epsilon();
+  for (int id = 0; id < batch; ++id) {
+    const size_t offset = static_cast<size_t>(id) * nm * n;
+    float norm = 0.0f;
+    for (size_t i = 0; i < static_cast<size_t>(nm) * n; ++i)
+      norm = std::max(norm, complex_magnitude(original[offset + i]));
+    for (size_t i = 0; i < static_cast<size_t>(nm) * n; ++i)
+      if (!std::isfinite(vectors[offset + i].x) ||
+          !std::isfinite(vectors[offset + i].y)) return false;
+    const std::vector<complex> a(original.begin() + offset,
+                                 original.begin() + offset + nm * n);
+    const std::vector<complex> v(vectors.begin() + offset,
+                                 vectors.begin() + offset + nm * n);
+    const std::vector<float> w(values.begin() + static_cast<size_t>(id) * n,
+                               values.begin() + static_cast<size_t>(id + 1) * n);
+    for (int i = 1; i < n; ++i) if (w[i] < w[i - 1]) return false;
+    const float r = complex_residual(a, v, w, nm, n);
+    const float o = complex_orthogonality(v, nm, n);
+    if (r > 64.0f * n * epsilon * norm || o > 64.0f * n * epsilon) {
+      std::printf("    matrix %d: residual/|A| = %g, orthogonality = %g\n",
+                  id, norm > 0 ? r / norm : r, o);
+      return false;
+    }
+  }
+  return true;
+}
+
+static int report(const char *name, bool ok)
+{
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  return ok ? 0 : 1;
+}
+
+static int run_regression_test()
+{
+  // Automatic routing only; overrides would bypass the paths under test.
+  unsetenv("EIGENG_METAL_CUTOFF");
+  unsetenv("EIGENG_METAL_MIN_BATCH");
+  unsetenv("EIGENG_COMPLEX_STAGED");
+  std::mt19937 generator(20261203);
+  float workspace_flag = 0.0f;  // any non-null wk selects the solve
+  int failures = 0;
+
+  // N=2 with L>=64 routes to staged Metal, which used to reject n<3 and
+  // leave a and w untouched.
+  {
+    const int n = 2, nm = 3, batch = 64;
+    std::vector<float> a = random_symmetric(generator, batch, nm, n, 1.0f);
+    const std::vector<float> original = a;
+    std::vector<float> w(static_cast<size_t>(batch) * n, NAN);
+    eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
+                       nullptr);
+    failures += report("real N=2 L=64 (staged route)",
+                       check_real_batch(original, a, w, batch, nm, n, n));
+  }
+
+  // Jacobi stopped on an absolute threshold, so matrices with a small norm
+  // were returned undiagonalized.
+  for (const float scale : {1.0e-7f, 1.0e-12f}) {
+    for (const int n : {8, 32}) {
+      const int nm = n + 1, batch = 2;
+      std::vector<float> a = random_symmetric(generator, batch, nm, n, scale);
+      const std::vector<float> original = a;
+      std::vector<float> w(static_cast<size_t>(batch) * n);
+      eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(),
+                         &workspace_flag, nullptr);
+      char name[96];
+      std::snprintf(name, sizeof(name),
+                    "real Jacobi N=%d scale=%g", n, scale);
+      failures += report(name,
+                         check_real_batch(original, a, w, batch, nm, n, n));
+    }
+  }
+  {
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    const int n = 16, nm = 17, batch = 2;
+    const float scale = 1.0e-9f;
+    std::vector<complex> a(static_cast<size_t>(batch) * nm * n, {0, 0});
+    for (int id = 0; id < batch; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      for (int col = 0; col < n; ++col) {
+        for (int row = 0; row < col; ++row) {
+          const complex value = {scale * distribution(generator),
+                                 scale * distribution(generator)};
+          a[offset + row + static_cast<size_t>(col) * nm] = value;
+          a[offset + col + static_cast<size_t>(row) * nm] =
+              complex_conjugate(value);
+        }
+        a[offset + col + static_cast<size_t>(col) * nm] =
+            {scale * distribution(generator), 0.0f};
+      }
+    }
+    const std::vector<complex> original = a;
+    std::vector<float> w(static_cast<size_t>(batch) * n);
+    complex complex_flag = {0, 0};
+    eigen_GPU_batch_CP(batch, nm, n, n, a.data(), w.data(), &complex_flag,
+                       nullptr);
+    failures += report("complex Jacobi N=16 scale=1e-9",
+                       check_complex_batch(original, a, w, batch, nm, n));
+  }
+
+  // Staged complex: a column that is already reduced gave alpha = 0 and
+  // NaN eigenvectors. Diagonal matrices make every column zero; the
+  // "partial" case is dense except for a decoupled last column, which is
+  // the first column the right-to-left reduction sees.
+  for (const bool diagonal : {true, false}) {
+    for (const int n : {64, 96}) {
+      const int nm = n, batch = n < 96 ? 16 : 4;  // both route to staged
+      std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+      std::vector<complex> a(static_cast<size_t>(batch) * nm * n, {0, 0});
+      for (int id = 0; id < batch; ++id) {
+        const size_t offset = static_cast<size_t>(id) * nm * n;
+        for (int col = 0; col < n; ++col) {
+          a[offset + col + static_cast<size_t>(col) * nm] =
+              {static_cast<float>(col % 7) - 3.0f, 0.0f};
+          if (diagonal || col == n - 1) continue;
+          for (int row = 0; row < col; ++row) {
+            const complex value = {distribution(generator),
+                                   distribution(generator)};
+            a[offset + row + static_cast<size_t>(col) * nm] = value;
+            a[offset + col + static_cast<size_t>(row) * nm] =
+                complex_conjugate(value);
+          }
+        }
+      }
+      const std::vector<complex> original = a;
+      std::vector<float> w(static_cast<size_t>(batch) * n);
+      complex complex_flag = {0, 0};
+      eigen_GPU_batch_CP(batch, nm, n, n, a.data(), w.data(), &complex_flag,
+                         nullptr);
+      char name[96];
+      std::snprintf(name, sizeof(name), "complex staged %s N=%d L=%d",
+                    diagonal ? "diagonal" : "partial", n, batch);
+      failures += report(name,
+                         check_complex_batch(original, a, w, batch, nm, n));
+    }
+  }
+
+  // Accelerate route (N>=128, small L) with m < n used to write n
+  // eigenvalues per matrix into w, overflowing it.
+  {
+    const int n = 128, nm = 129, batch = 3, m = 5, guard = 64;
+    std::vector<float> a = random_symmetric(generator, batch, nm, n, 1.0f);
+    const std::vector<float> original = a;
+    const float sentinel = 12345.0f;
+    std::vector<float> w(static_cast<size_t>(batch) * m + guard, sentinel);
+    eigen_GPU_batch_FP(batch, nm, n, m, a.data(), w.data(), &workspace_flag,
+                       nullptr);
+    bool ok = true;
+    for (int i = 0; i < guard; ++i)
+      ok = ok && w[static_cast<size_t>(batch) * m + i] == sentinel;
+    ok = ok && check_real_batch(original, a, w, batch, nm, n, m);
+    failures += report("Accelerate N=128 L=3 m=5 (no w overflow)", ok);
+  }
+
+  // A synchronous staged call made while asynchronous jobs hold the whole
+  // buffer pool used to fail with status 1.
+  {
+    const int n = 64, nm = 64, batch = 32, held = 4;
+    std::vector<std::vector<float>> a(held + 1), w(held + 1), original(held + 1);
+    std::vector<gpuJob_t> jobs(held, nullptr);
+    bool ok = true;
+    for (int job = 0; job <= held; ++job) {
+      a[job] = random_symmetric(generator, batch, nm, n, 1.0f);
+      original[job] = a[job];
+      w[job].resize(static_cast<size_t>(batch) * n);
+    }
+    for (int job = 0; job < held; ++job) {
+      jobs[job] = eigen_GPU_batch_FP_staged_async(
+          batch, nm, n, n, a[job].data(), w[job].data());
+      ok = ok && jobs[job] != nullptr;
+    }
+    const int status = eigen_GPU_batch_FP_staged(
+        batch, nm, n, n, a[held].data(), w[held].data());
+    ok = ok && status == 0 &&
+         check_real_batch(original[held], a[held], w[held], batch, nm, n, n);
+    for (int job = 0; job < held; ++job) {
+      if (jobs[job] == nullptr) continue;
+      ok = ok && eigen_GPU_batch_wait(jobs[job]) == 0 &&
+           check_real_batch(original[job], a[job], w[job], batch, nm, n, n);
+    }
+    failures += report("sync staged call with pool exhausted", ok);
+  }
+
+  std::printf("%d regression failure(s)\n", failures);
+  return failures;
+}
+
 int main(int argc, char **argv)
 {
+  if (argc == 2 && std::string(argv[1]) == "test-regression")
+    return run_regression_test();
   if (argc == 2 && std::string(argv[1]) == "bench") return run_benchmark();
   if (argc == 2 && std::string(argv[1]) == "bench-staged")
     return run_staged_benchmark();
