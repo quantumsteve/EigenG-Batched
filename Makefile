@@ -65,5 +65,6 @@ bench-complex:
 
 check:
 	make -f $(MAKEFILE) test test-staged test-async test-async-pool \
-		test-routing probe reflector-complex stress test-complex
+		test-routing probe reflector-complex stress test-complex \
+		test-complex-staged
 

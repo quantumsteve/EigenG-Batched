@@ -62,6 +62,7 @@ kernel void eigen_complex_householder_staged(
     uint lane [[thread_position_in_threadgroup]],
     uint batch [[threadgroup_position_in_grid]])
 {
+  constexpr uint THREADS=256;
   const uint n=params.n,nm=params.nm;
   a+=size_t(batch)*nm*n;
   d+=size_t(batch)*n;
@@ -70,38 +71,61 @@ kernel void eigen_complex_householder_staged(
   betas+=size_t(batch)*n;
   alphas+=size_t(batch)*n;
   work+=size_t(batch)*n*n;
-  if(lane!=0)return;
-  for(uint i=0;i<n;++i)a[i+size_t(i)*nm].y=0;
+  threadgroup float reduction[THREADS];
+  threadgroup float real_state[1];
+  threadgroup float2 complex_state[1];
+  for(uint i=lane;i<n;i+=THREADS)a[i+size_t(i)*nm].y=0;
+  threadgroup_barrier(mem_flags::mem_device);
   for(int col=int(n)-1;col>=1;--col){
     const uint len=uint(col);
     device float2 *u=reflectors+size_t(col-1)*n;
     float norm2=0;
-    for(uint r=0;r<len;++r){u[r]=a[r+size_t(col)*nm];norm2+=dot(u[r],u[r]);}
-    const float last=length(u[len-1]);
-    const float2 phase=last==0?float2(1,0):u[len-1]/last;
-    const float norm=sqrt(norm2);
-    const float2 alpha=-norm*phase;
-    e[col-1]=norm;
-    alphas[col-1]=alpha;
+    for(uint r=lane;r<len;r+=THREADS){u[r]=a[r+size_t(col)*nm];norm2+=dot(u[r],u[r]);}
+    reduction[lane]=norm2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint stride=THREADS/2;stride;stride>>=1){
+      if(lane<stride)reduction[lane]+=reduction[lane+stride];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(lane==0){
+      const float last=length(u[len-1]);
+      const float norm=sqrt(reduction[0]);
+      complex_state[0]=(last==0?float2(1,0):u[len-1]/last)*(-norm);
+      real_state[0]=norm;
+      e[col-1]=norm;
+      alphas[col-1]=complex_state[0];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    norm2=reduction[0];
     if(norm2==0){betas[col-1]=0;continue;}
-    u[len-1]-=alpha;
+    if(lane==0)u[len-1]-=complex_state[0];
+    threadgroup_barrier(mem_flags::mem_device);
     float u2=0;
-    for(uint r=0;r<len;++r)u2+=dot(u[r],u[r]);
-    const float beta=2.0f/u2;
-    betas[col-1]=beta;
-    for(uint r=0;r<len;++r)
+    for(uint r=lane;r<len;r+=THREADS)u2+=dot(u[r],u[r]);
+    reduction[lane]=u2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint stride=THREADS/2;stride;stride>>=1){
+      if(lane<stride)reduction[lane]+=reduction[lane+stride];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(lane==0){real_state[0]=2.0f/reduction[0];betas[col-1]=real_state[0];}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float beta=real_state[0];
+    for(uint r=lane;r<len;r+=THREADS)
       for(uint c=0;c<len;++c) {
         float2 x=a[min(r,c)+size_t(max(r,c))*nm];
         work[r+size_t(c)*n]=r<=c?x:conj2(x);
       }
-    for(uint c=0;c<len;++c){
+    threadgroup_barrier(mem_flags::mem_device);
+    for(uint c=lane;c<len;c+=THREADS){
       float2 projection=0;
       for(uint r=0;r<len;++r)
         projection+=mul2(conj2(u[r]),work[r+size_t(c)*n]);
       for(uint r=0;r<len;++r)
         work[r+size_t(c)*n]-=mul2(projection*beta,u[r]);
     }
-    for(uint r=0;r<len;++r){
+    threadgroup_barrier(mem_flags::mem_device);
+    for(uint r=lane;r<len;r+=THREADS){
       float2 projection=0;
       for(uint c=0;c<len;++c)
         projection+=mul2(work[r+size_t(c)*n],u[c]);
@@ -112,8 +136,9 @@ kernel void eigen_complex_householder_staged(
       for(uint c=r;c<len;++c)
         a[r+size_t(c)*nm]=work[r+size_t(c)*n];
   }
-  for(uint i=0;i<n;++i)d[i]=a[i+size_t(i)*nm].x;
-  e[n-1]=0;
+  threadgroup_barrier(mem_flags::mem_device);
+  for(uint i=lane;i<n;i+=THREADS)d[i]=a[i+size_t(i)*nm].x;
+  if(lane==0)e[n-1]=0;
 }
 
 kernel void eigen_complex_prepare_staged(

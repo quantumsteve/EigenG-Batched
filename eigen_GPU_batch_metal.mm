@@ -1201,7 +1201,7 @@ eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
   [h setBuffer:beta offset:0 atIndex:4];[h setBuffer:alphas offset:0 atIndex:5];
   [h setBuffer:p offset:0 atIndex:6];[h setBuffer:matrix_p offset:0 atIndex:7];
   [h dispatchThreadgroups:MTLSizeMake(L,1,1)
-      threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+      threadsPerThreadgroup:MTLSizeMake(256,1,1)];
   [h endEncoding];
   id<MTLComputeCommandEncoder>q=[command computeCommandEncoder];
   [q setComputePipelineState:ql_parallel_pipeline];
