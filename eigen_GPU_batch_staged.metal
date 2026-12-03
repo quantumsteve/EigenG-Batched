@@ -13,114 +13,244 @@ struct staged_ql_params {
   uint sweeps_per_pass;  // eigen_ql_staged: 1 .. QL_MAX_SWEEPS
 };
 
+// Sum over the threadgroup; every thread gets the total. scratch needs one
+// float per simdgroup.
+static float householder_group_sum(float value, threadgroup float *scratch,
+                                   uint simd_lane, uint simd_group,
+                                   uint simd_groups)
+{
+  value = simd_sum(value);
+  if (simd_lane == 0) scratch[simd_group] = value;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = simd_lane < simd_groups ? scratch[simd_lane] : 0.0f;
+  total = simd_sum(total);
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // scratch is reused
+  return total;
+}
+
+// Maximum over the threadgroup; every thread gets it.
+static float householder_group_max(float value, threadgroup float *scratch,
+                                   uint simd_lane, uint simd_group,
+                                   uint simd_groups)
+{
+  value = simd_max(value);
+  if (simd_lane == 0) scratch[simd_group] = value;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = simd_lane < simd_groups ? scratch[simd_lane] : 0.0f;
+  total = simd_max(total);
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // scratch is reused
+  return total;
+}
+
+constant uint HOUSEHOLDER_MAX_N = 512;
+constant uint HOUSEHOLDER_ROW_SLOTS = HOUSEHOLDER_MAX_N / 32;
+constant uint HOUSEHOLDER_PARTIALS = 8;
+
+// Householder tridiagonalization of the upper triangle of A (one
+// threadgroup per matrix): reflector k is H_k = I - beta_k v v^T acting on
+// indices k+1 .. n-1, with v stored in a(k+1:n-1, k); d and e receive the
+// tridiagonal matrix. v is normalized to v_0 = 1 (so |v_i| <= 1), which
+// keeps |v|^2, here and in the back transformation, clear of underflow
+// and overflow whatever the scale of A.
+//
+// Step k forms v from x = A(k, k+1:n-1), then p = beta A v and
+// w = p - (beta/2)(v.p) v over the trailing block B = A(k+1:, k+1:), and
+// the update is B -= v w^T + w v^T. The update is applied lazily: one pass
+// over B both applies step k-1's update and accumulates step k's A v, so
+// the trailing triangle is read and written once per step. Simdgroups take
+// columns of B in turn, lanes take rows (coalesced). For column j, the
+// lanes' dot product gives sum_{i<=j} B(i,j) v_i of (A v)_j, and each lane
+// accumulates B(i,j) v_j into (A v)_i, i < j, in registers; per-simdgroup
+// partial sums are combined in threadgroup memory, eight rows at a time.
+// The pass also keeps row
+// k+1 of B, from which the next x follows without reading it back.
+//
+// Requires n <= HOUSEHOLDER_MAX_N, a simdgroup width of 32 and threadgroup
+// buffer 0 of (6 + min(simdgroups, 8)) n floats.
 kernel void eigen_householder_staged(
     device float *a [[buffer(0)]],
     device float *d [[buffer(1)]],
     device float *e [[buffer(2)]],
     constant staged_matrix_params &params [[buffer(3)]],
+    threadgroup float *shared [[threadgroup(0)]],
     uint lane [[thread_position_in_threadgroup]],
+    uint thread_count [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]],
     uint batch [[threadgroup_position_in_grid]])
 {
-  constexpr uint THREADS = 256;
   const uint n = params.n;
   const uint nm = params.nm;
   a += size_t(batch) * nm * n;
   d += size_t(batch) * n;
   e += size_t(batch) * n;
-  threadgroup float reduction[THREADS];
-  threadgroup float v[513];
-  threadgroup float p[513];
-  threadgroup float state[1];
+  threadgroup float scratch[32];
+  threadgroup float first[1];
+
+  if (n <= 2) {
+    if (lane == 0) {
+      for (uint i = 0; i < n; ++i) d[i] = a[i + size_t(i) * nm];
+      if (n == 2) e[0] = a[size_t(nm)];
+      e[n - 1] = 0.0f;
+    }
+    return;
+  }
+
+  // v and w of the current and previous steps alternate between two
+  // buffers; v holds x until the reflector is formed.
+  threadgroup float *v_buffer = shared;           // [2][n]
+  threadgroup float *w_buffer = shared + 2 * n;   // [2][n]
+  threadgroup float *row = shared + 4 * n;        // row k+1 of B
+  threadgroup float *column_dot = shared + 5 * n;
+  threadgroup float *partial = shared + 6 * n;    // [8][n]
+
+  for (uint i = lane; i + 1 < n; i += thread_count)
+    v_buffer[i] = a[size_t(1 + i) * nm];  // x = A(0, 1:n-1)
+  if (lane == 0) d[0] = a[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint k = 0; k + 2 < n; ++k) {
+    const uint current = k & 1;
+    threadgroup float *v = v_buffer + current * n;
+    threadgroup float *w = w_buffer + current * n;
+    threadgroup float *v_previous = v_buffer + (current ^ 1) * n;
+    threadgroup float *w_previous = w_buffer + (current ^ 1) * n;
     const uint length = n - k - 1;
-    float local_norm = 0.0f;
-    for (uint i = lane; i < length; i += THREADS) {
-      const uint row = k + 1 + i;
-      const float value = a[k + size_t(row) * nm];
+
+    // Reflector from x, in units u = scale x (scale an exact power of two,
+    // 1 unless |x|^2 is outside [2^-100, 2^100]): alpha = -sign(u0) |u|,
+    // v = (u - alpha e_1) / (u0 - alpha), so v_0 = 1 and
+    // |v|^2 = 1 + (|u|^2 - u0^2) / (u0 - alpha)^2.
+    if (lane == 0) first[0] = v[0];
+    float local = 0.0f;
+    for (uint i = lane; i < length; i += thread_count) local += v[i] * v[i];
+    float norm_squared = householder_group_sum(
+        local, scratch, simd_lane, simd_group, simd_groups);
+    float scale = 1.0f;
+    if (!(norm_squared >= 0x1p-100f && norm_squared <= 0x1p100f)) {
+      // Rare (uniform) path: zero, tiny, huge or non-finite x.
+      local = 0.0f;
+      for (uint i = lane; i < length; i += thread_count)
+        local = max(local, abs(v[i]));
+      const float maximum = householder_group_max(
+          local, scratch, simd_lane, simd_group, simd_groups);
+      if (maximum > 0.0f && isfinite(maximum)) {
+        int exponent;
+        frexp(maximum, exponent);
+        exponent = clamp(exponent, -125, 125);  // keep scale normal
+        scale = ldexp(1.0f, -exponent);
+        local = 0.0f;
+        for (uint i = lane; i < length; i += thread_count) {
+          const float u = v[i] * scale;
+          local += u * u;
+        }
+        norm_squared = householder_group_sum(
+            local, scratch, simd_lane, simd_group, simd_groups);
+      } else if (maximum == 0.0f) {
+        norm_squared = 0.0f;
+      }
+    }
+    const float u0 = first[0] * scale;
+    const bool zero_reflector = norm_squared == 0.0f;
+    const float alpha = -copysign(sqrt(norm_squared), u0);
+    const float v0 = u0 - alpha;  // |v0| >= |u_i|
+    const float tail = max(norm_squared - u0 * u0, 0.0f);
+    const float beta = zero_reflector
+        ? 0.0f : 2.0f / (1.0f + tail / (v0 * v0));
+    const float factor = zero_reflector ? 0.0f : scale / v0;
+    if (lane == 0) e[k] = alpha / scale;
+    for (uint i = lane; i < length; i += thread_count) {
+      // Written as an override: a single select here crashed the Metal
+      // GPU compiler service (macOS 26, M5 Pro).
+      float value = v[i] * factor;
+      if (i == 0) value = zero_reflector ? 0.0f : 1.0f;
       v[i] = value;
-      local_norm += value * value;
+      a[k + 1 + i + size_t(k) * nm] = value;
     }
-    reduction[lane] = local_norm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
-      if (lane < stride) reduction[lane] += reduction[lane + stride];
+
+    // Fused pass over B: apply step k-1's update (B was indexed from k
+    // then, hence the + 1), accumulate A v.
+    float accumulated[HOUSEHOLDER_ROW_SLOTS];
+#pragma unroll
+    for (uint t = 0; t < HOUSEHOLDER_ROW_SLOTS; ++t) accumulated[t] = 0.0f;
+    const bool update = k > 0;
+    for (uint j = simd_group; j < length; j += simd_groups) {
+      device float *column = a + (k + 1) + size_t(k + 1 + j) * nm;
+      const float vj = v[j];
+      const float vj_previous = update ? v_previous[j + 1] : 0.0f;
+      const float wj_previous = update ? w_previous[j + 1] : 0.0f;
+      float dot = 0.0f;
+#pragma unroll
+      for (uint t = 0; t < HOUSEHOLDER_ROW_SLOTS; ++t) {
+        const uint i = simd_lane + 32 * t;
+        if (32 * t > j) break;  // uniform across the simdgroup
+        if (i <= j) {
+          float value = column[i];
+          if (update) {
+            value -= v_previous[i + 1] * wj_previous +
+                     w_previous[i + 1] * vj_previous;
+            column[i] = value;
+          }
+          dot += value * v[i];
+          if (i < j) accumulated[t] += value * vj;
+          if (i == 0) row[j] = value;
+        }
+      }
+      dot = simd_sum(dot);
+      if (simd_lane == 0) column_dot[j] = dot;
+    }
+    // HOUSEHOLDER_PARTIALS rows of partial sums: simdgroup g adds into row
+    // g % HOUSEHOLDER_PARTIALS in round g / HOUSEHOLDER_PARTIALS.
+    const uint partial_rows = min(simd_groups, HOUSEHOLDER_PARTIALS);
+    const uint rounds = (simd_groups + partial_rows - 1) / partial_rows;
+    for (uint round = 0; round < rounds; ++round) {
+      if (simd_group / partial_rows == round) {
+        threadgroup float *target = partial + (simd_group % partial_rows) * n;
+#pragma unroll
+        for (uint t = 0; t < HOUSEHOLDER_ROW_SLOTS; ++t) {
+          const uint i = simd_lane + 32 * t;
+          if (i < length)
+            target[i] = round == 0 ? accumulated[t]
+                                   : target[i] + accumulated[t];
+        }
+      }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const bool zero_reflector = (reduction[0] == 0.0f);
-    if (lane == 0) {
-      const float alpha = -copysign(sqrt(reduction[0]), v[0]);
-      e[k] = alpha;
-      if (!zero_reflector) v[0] -= alpha;
+    // p = beta A v, w = p - (beta/2)(v.p) v.
+    local = 0.0f;
+    for (uint i = lane; i < length; i += thread_count) {
+      float sum = column_dot[i];
+      for (uint g = 0; g < partial_rows; ++g) sum += partial[g * n + i];
+      const float p = beta * sum;
+      w[i] = p;
+      local += v[i] * p;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (zero_reflector) {
-      for (uint i = lane; i < length; i += THREADS) {
-        a[k + 1 + i + size_t(k) * nm] = 0.0f;
-      }
-      threadgroup_barrier(mem_flags::mem_device);
-      continue;
-    }
-
-    local_norm = 0.0f;
-    for (uint i = lane; i < length; i += THREADS) {
-      local_norm += v[i] * v[i];
-    }
-    reduction[lane] = local_norm;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
-      if (lane < stride) reduction[lane] += reduction[lane + stride];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lane == 0) state[0] = 2.0f / reduction[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float beta = state[0];
-
-    for (uint i = lane; i < length; i += THREADS) {
-      float value = 0.0f;
-      for (uint j = 0; j < length; ++j) {
-        const uint row = k + 1 + i;
-        const uint col = k + 1 + j;
-        value += a[min(row, col) + size_t(max(row, col)) * nm] * v[j];
-      }
-      p[i] = beta * value;
-    }
+    const float correction = 0.5f * beta * householder_group_sum(
+        local, scratch, simd_lane, simd_group, simd_groups);
+    for (uint i = lane; i < length; i += thread_count) w[i] -= correction * v[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float local_correction = 0.0f;
-    for (uint i = lane; i < length; i += THREADS) {
-      local_correction += v[i] * p[i];
-    }
-    reduction[lane] = local_correction;
+    // Row k+1 after step k: the diagonal goes to d, the rest is the next
+    // x (in the buffer of the previous v, no longer needed).
+    const float v_first = v[0];
+    const float w_first = w[0];
+    for (uint i = lane; i + 1 < length; i += thread_count)
+      v_previous[i] = row[i + 1] - (v_first * w[i + 1] + w_first * v[i + 1]);
+    if (lane == 0) d[k + 1] = row[0] - 2.0f * v_first * w_first;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
-      if (lane < stride) reduction[lane] += reduction[lane + stride];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lane == 0) state[0] = 0.5f * beta * reduction[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float correction = state[0];
-
-    for (uint i = lane; i < length; i += THREADS) {
-      p[i] -= correction * v[i];
-      a[k + 1 + i + size_t(k) * nm] = v[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint row = lane; row < length; row += THREADS) {
-      for (uint col = row; col < length; ++col) {
-        a[k + 1 + row + size_t(k + 1 + col) * nm] -=
-            v[row] * p[col] + p[row] * v[col];
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_device);
   }
 
-  for (uint i = lane; i < n; i += THREADS) {
-    d[i] = a[i + size_t(i) * nm];
-  }
+  // Step n-3's update reaches A(n-1, n-1) here; its row n-2 is the last x.
+  threadgroup_barrier(mem_flags::mem_device);
   if (lane == 0) {
-    if (n > 1) e[n - 2] = a[n - 2 + size_t(n - 1) * nm];
+    const uint last = (n - 3) & 1;
+    threadgroup const float *v = v_buffer + last * n;
+    threadgroup const float *w = w_buffer + last * n;
+    d[n - 1] = a[(n - 1) + size_t(n - 1) * nm] - 2.0f * v[1] * w[1];
+    e[n - 2] = v_buffer[(last ^ 1) * n];
     e[n - 1] = 0.0f;
   }
 }
@@ -249,6 +379,7 @@ kernel void eigen_ql_staged(
   // rotations, so that the producer's next write cannot race the reads
   // that follow this iteration's barrier.
   threadgroup int finished_flag[2];
+  threadgroup float unscale_shared[1];  // undoes the scaling below
   d += size_t(batch) * n;
   e += size_t(batch) * n;
   z += size_t(batch) * n * n;
@@ -277,6 +408,34 @@ kernel void eigen_ql_staged(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  // Scale T by a power of two near 1 / max_i (|d_i| + |e_i|) (exact), so
+  // that the squares in the recurrence neither overflow nor underflow, and
+  // also split where |e_m| <= eps |T| (a backward-stable perturbation): a
+  // purely relative test never splits off noise-level blocks, whose
+  // squares flush to zero and stall the sweep.
+  float split_floor = 0.0f;
+  if (producer_group) {
+    float local = 0.0f;
+    for (uint i = lane; i < n; i += simd_width)
+      local = max(local, abs(local_d[i]) + abs(local_e[i]));
+    const float norm = simd_max(local);
+    float unscale = 1.0f;
+    if (norm > 0.0f && isfinite(norm)) {
+      int exponent;
+      frexp(norm, exponent);
+      exponent = clamp(exponent, -125, 125);  // keep scale normal
+      const float scale = ldexp(1.0f, -exponent);
+      unscale = ldexp(1.0f, exponent);
+      for (uint i = lane; i < n; i += simd_width) {
+        local_d[i] *= scale;
+        local_e[i] *= scale;
+      }
+      split_floor = FLT_EPSILON * (norm * scale);
+    }
+    if (producer) unscale_shared[0] = unscale;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
   // Producer state, uniform across simdgroup 0.
   uint l = 0;
   uint iteration = 0;
@@ -304,7 +463,7 @@ kernel void eigen_ql_staged(
           if (index + 1 < n) {
             const float threshold = FLT_EPSILON *
                 (abs(local_d[index]) + abs(local_d[index + 1]));
-            split = abs(local_e[index]) <= threshold;
+            split = abs(local_e[index]) <= max(threshold, split_floor);
           }
           const uint found = simd_min(split ? index : 0xffffffffu);
           if (found != 0xffffffffu) {
@@ -479,9 +638,10 @@ kernel void eigen_ql_staged(
       z[row + size_t(other) * n] = column;
     }
   }
+  const float unscale = unscale_shared[0];
   for (uint index = lane; index < n; index += thread_count) {
-    d[index] = local_d[index];
-    e[index] = local_e[index];
+    d[index] = local_d[index] * unscale;
+    e[index] = local_e[index] * unscale;
   }
 }
 

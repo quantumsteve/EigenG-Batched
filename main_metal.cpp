@@ -1345,6 +1345,56 @@ static int run_regression_test()
     failures += report("real staged N=64 L=32 m=10 (no w overflow)", ok);
   }
 
+  // Structured inputs for the staged Householder/QL path. Rank-one and
+  // block-zero matrices leave noise-level tridiagonal blocks that a purely
+  // relative QL split test never deflated (convergence failure, all ones
+  // N=31 and N=512); 1e18 overflowed and 1e-18 underflowed |v|^2 and the
+  // QL rotations.
+  {
+    struct structured {
+      const char *name;
+      int n;
+      int batch;
+      float scale;
+      int kind;  // 0 random, 1 all ones, 2 rank one, 3 zero middle block
+    };
+    const structured cases[] = {
+        {"all ones", 31, 4, 1.0f, 1},     {"all ones", 512, 1, 1.0f, 1},
+        {"rank one", 65, 4, 1.0f, 2},     {"zero middle block", 96, 2, 1.0f, 3},
+        {"scale 1e18", 129, 2, 1e18f, 0}, {"scale 1e18", 512, 1, 1e18f, 0},
+        {"scale 1e-18", 129, 2, 1e-18f, 0}};
+    for (const structured &test : cases) {
+      const int n = test.n, nm = n + 1, batch = test.batch;
+      std::vector<float> original =
+          random_symmetric(generator, batch, nm, n, 1.0f);
+      for (int id = 0; id < batch; ++id) {
+        float *matrix = original.data() + static_cast<size_t>(id) * nm * n;
+        std::vector<float> u(n);
+        for (int i = 0; i < n; ++i) u[i] = matrix[i];  // first column
+        for (int col = 0; col < n; ++col)
+          for (int row = 0; row < n; ++row) {
+            float &value = matrix[row + static_cast<size_t>(col) * nm];
+            if (test.kind == 1) value = 1.0f;
+            if (test.kind == 2) value = u[row] * u[col];
+            if (test.kind == 3 && row != col && row >= n / 3 &&
+                row < 2 * n / 3 && col >= n / 3 && col < 2 * n / 3)
+              value = 0.0f;
+            value *= test.scale;
+          }
+      }
+      std::vector<float> a = original;
+      std::vector<float> w(static_cast<size_t>(batch) * n);
+      const int status =
+          eigen_GPU_batch_FP_staged(batch, nm, n, n, a.data(), w.data());
+      char name[96];
+      std::snprintf(name, sizeof(name), "real staged %s N=%d L=%d",
+                    test.name, n, batch);
+      failures += report(name, status == 0 &&
+                                   check_real_batch(original, a, w, batch,
+                                                    nm, n, n));
+    }
+  }
+
   // eigen_GPU_batch_CP_staged is public and must reject invalid arguments
   // instead of dispatching with them.
   {

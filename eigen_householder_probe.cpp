@@ -79,6 +79,33 @@ static float maximum_difference(const std::vector<float> &a,
   return result;
 }
 
+// Reflectors: v_k is stored below the diagonal in column k by both the
+// serial and the parallel kernel, up to scale (the parallel kernel
+// normalizes v_0 = 1), so each is divided by its first entry. (The parallel
+// kernel leaves the trailing upper triangle partly updated, so that is not
+// compared.)
+static float maximum_reflector_difference(const std::vector<float> &a,
+                                          const std::vector<float> &b,
+                                          int nm, int n)
+{
+  float result = 0.0f;
+  for (int col = 0; col + 2 < n; ++col) {
+    const float a0 = a[col + 1 + static_cast<size_t>(col) * nm];
+    const float b0 = b[col + 1 + static_cast<size_t>(col) * nm];
+    if (a0 == 0.0f || b0 == 0.0f) {
+      if (a0 != b0) return INFINITY;  // one zero reflector, one not
+      continue;
+    }
+    for (int row = col + 1; row < n; ++row) {
+      const float left = a[row + static_cast<size_t>(col) * nm] / a0;
+      const float right = b[row + static_cast<size_t>(col) * nm] / b0;
+      if (!std::isfinite(left) || !std::isfinite(right)) return INFINITY;
+      result = std::max(result, std::abs(left - right));
+    }
+  }
+  return result;
+}
+
 static float maximum_upper_difference(const std::vector<float> &a,
                                       const std::vector<float> &b,
                                       int nm, int n)
@@ -338,7 +365,7 @@ int main()
             nm, n, parallel_gpu.data(), parallel_pipeline_z.data()) : 1;
 
     std::printf("N=%3d d=%.3e e=%.3e matrix=%.3e repeat=%.3e "
-                "parallel_d=%.3e parallel_e=%.3e parallel_upper=%.3e "
+                "parallel_d=%.3e parallel_e=%.3e parallel_reflectors=%.3e "
                 "parallel_repeat=%.3e parallel_res=%.3e parallel_orth=%.3e "
                 "ql=%.3e ql_res=%.3e ql_orth=%.3e ql_repeat=%.3e "
                 "parallel_ql=%.3e parallel_ql_res=%.3e "
@@ -351,7 +378,7 @@ int main()
                 repeat_difference,
                 maximum_difference(gpu_d, parallel_d),
                 maximum_difference(gpu_e, parallel_e),
-                maximum_upper_difference(gpu, parallel_gpu, nm, n),
+                maximum_reflector_difference(gpu, parallel_gpu, nm, n),
                 parallel_repeat_difference,
                 full_residual(input, parallel_pipeline_d, parallel_pipeline_z,
                               nm, n),

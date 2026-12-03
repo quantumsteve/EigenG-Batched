@@ -450,11 +450,35 @@ eigen_GPU_batch_complex_reflector_probe(
   return 0;
 }
 
+// Threads for eigen_householder_staged, measured on an M5 Pro: 512 where
+// few threadgroups share a core (N > 256 always fills one core's
+// threadgroup memory; small batches), 256 otherwise (more resident
+// threadgroups per core). At N=512/L=8 512 threads take 11.4 ms instead
+// of 18.9 ms; at N=256/L=64, 6.1 ms instead of 6.9 ms.
+static NSUInteger householder_thread_count(const int n, const int L)
+{
+  const NSUInteger wanted = (n > 256 || (n > 64 && L < 32)) ? 512 : 256;
+  const NSUInteger limit =
+      [householder_parallel_pipeline maxTotalThreadsPerThreadgroup] / 32 * 32;
+  return std::min(wanted, limit);
+}
+
+// Threadgroup buffer 0 of eigen_householder_staged: (6 + 8) n floats
+// (HOUSEHOLDER_PARTIALS = 8 rows of partial sums), rounded up to 16 bytes.
+static NSUInteger householder_shared_bytes(const int n)
+{
+  const NSUInteger bytes = 14 * sizeof(float) * static_cast<NSUInteger>(n);
+  return (bytes + 15) / 16 * 16;
+}
+
 extern "C" int
 eigen_GPU_batch_householder_parallel_probe(const int nm, const int n,
                                            float *a, float *d, float *e)
 {
   if (report_probe_error()) return 1;
+  if (n < 1 || n > 512 || nm < n || a == nullptr || d == nullptr ||
+      e == nullptr)
+    return 2;  // eigen_householder_staged handles n <= 512
   struct {
     uint32_t nm;
     uint32_t n;
@@ -477,8 +501,9 @@ eigen_GPU_batch_householder_parallel_probe(const int nm, const int n,
   [encoder setBuffer:diagonal offset:0 atIndex:1];
   [encoder setBuffer:off_diagonal offset:0 atIndex:2];
   [encoder setBuffer:parameters offset:0 atIndex:3];
+  [encoder setThreadgroupMemoryLength:householder_shared_bytes(n) atIndex:0];
   [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+         threadsPerThreadgroup:MTLSizeMake(householder_thread_count(n, 1), 1, 1)];
   [encoder endEncoding];
   [command commit];
   [command waitUntilCompleted];
@@ -845,8 +870,10 @@ submit_staged_job(const int L, const int nm, const int n,
     [householder setBuffer:diagonal offset:0 atIndex:1];
     [householder setBuffer:off_diagonal offset:0 atIndex:2];
     [householder setBuffer:matrix_parameters offset:0 atIndex:3];
+    [householder setThreadgroupMemoryLength:householder_shared_bytes(n)
+                                    atIndex:0];
     [householder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+               threadsPerThreadgroup:MTLSizeMake(householder_thread_count(n, L), 1, 1)];
     [householder endEncoding];
   };
   auto encode_ql = [&](id<MTLCommandBuffer> command) {
