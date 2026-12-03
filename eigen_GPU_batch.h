@@ -59,6 +59,10 @@ int
 eigen_GPU_batch_FP_staged(const int L, const int nm, const int n,
                           const int m, float * a, float * w);
 
+int
+eigen_GPU_batch_CP_staged(const int L, const int nm, const int n,
+                          const int m, gpuFloatComplex * a, float * w);
+
 typedef void * gpuJob_t;
 
 gpuJob_t
@@ -74,6 +78,10 @@ int
 eigen_GPU_batch_complex_reflector_probe(
     const int nm, const int n, gpuFloatComplex *a, float *d, float *e,
     gpuFloatComplex *reflectors, float *betas);
+
+int
+eigen_GPU_batch_CP_staged(const int L, const int nm, const int n,
+                          const int m, gpuFloatComplex *a, float *w);
 
 int
 eigen_GPU_batch_householder_probe(const int nm, const int n, float * a,

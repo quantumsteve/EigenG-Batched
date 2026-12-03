@@ -54,6 +54,9 @@ stress:
 test-complex:
 	make -f $(MAKEFILE) test-complex
 
+test-complex-staged:
+	make -f $(MAKEFILE) test-complex-staged
+
 reflector-complex:
 	make -f $(MAKEFILE) reflector-complex
 

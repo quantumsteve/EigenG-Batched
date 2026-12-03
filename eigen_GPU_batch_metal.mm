@@ -29,6 +29,9 @@ static id<MTLCommandQueue> command_queue;
 static id<MTLComputePipelineState> pipeline;
 static id<MTLComputePipelineState> complex_pipeline;
 static id<MTLComputePipelineState> complex_reflector_probe_pipeline;
+static id<MTLComputePipelineState> complex_householder_pipeline;
+static id<MTLComputePipelineState> complex_prepare_pipeline;
+static id<MTLComputePipelineState> complex_backtransform_pipeline;
 static id<MTLComputePipelineState> householder_probe_pipeline;
 static id<MTLComputePipelineState> householder_parallel_pipeline;
 static id<MTLComputePipelineState> ql_probe_pipeline;
@@ -198,6 +201,17 @@ void initialize_metal()
                                     error:&error];
   metal_error = error;
   if (complex_reflector_probe_pipeline == nil) return;
+  for (auto [name,target] : {
+      std::pair{@"eigen_complex_householder_staged",&complex_householder_pipeline},
+      std::pair{@"eigen_complex_prepare_staged",&complex_prepare_pipeline},
+      std::pair{@"eigen_complex_backtransform_staged",&complex_backtransform_pipeline}}) {
+    id<MTLFunction> function=[library newFunctionWithName:name];
+    if(function==nil)return;
+    error=nil;
+    *target=[device newComputePipelineStateWithFunction:function error:&error];
+    metal_error=error;
+    if(*target==nil)return;
+  }
   id<MTLFunction> probe_function =
       [library newFunctionWithName:@"eigen_householder_probe"];
   if (probe_function == nil) return;
@@ -263,6 +277,9 @@ bool report_metal_error()
 {
   if (pipeline != nil && complex_pipeline != nil &&
       complex_reflector_probe_pipeline != nil &&
+      complex_householder_pipeline != nil &&
+      complex_prepare_pipeline != nil &&
+      complex_backtransform_pipeline != nil &&
       householder_probe_pipeline != nil &&
       householder_parallel_pipeline != nil &&
       ql_probe_pipeline != nil && ql_parallel_pipeline != nil &&
@@ -1130,5 +1147,96 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
             static_cast<const float *>([eigenvalues contents]) +
                 eigenvalue_size / sizeof(float),
             w);
+}
+
+extern "C" int
+eigen_GPU_batch_CP_staged(const int L,const int nm,const int n,const int m,
+                          gpuFloatComplex*a,float*w) {
+  std::call_once(metal_init_flag,initialize_metal);
+  if(report_metal_error())return 1;
+  struct {uint32_t nm;uint32_t n;} params={
+      static_cast<uint32_t>(nm),static_cast<uint32_t>(n)};
+  struct {uint32_t n;uint32_t max_iterations;} ql_params={
+      static_cast<uint32_t>(n),256};
+  const size_t matrix_count=size_t(L)*nm*n;
+  const size_t vector_count=size_t(L)*n*n;
+  const size_t diagonal_count=size_t(L)*n;
+  id<MTLBuffer>matrix=[device newBufferWithBytes:a
+      length:sizeof(gpuFloatComplex)*matrix_count options:MTLResourceStorageModeShared];
+  id<MTLBuffer>d=[device newBufferWithLength:sizeof(float)*diagonal_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>e=[device newBufferWithLength:sizeof(float)*diagonal_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>u=[device newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>beta=[device newBufferWithLength:sizeof(float)*diagonal_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>alphas=[device
+      newBufferWithLength:sizeof(gpuFloatComplex)*diagonal_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>p=[device newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>zr=[device newBufferWithLength:sizeof(float)*vector_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>zc=[device newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>qmatrix=[device
+      newBufferWithLength:sizeof(gpuFloatComplex)*vector_count
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>errors=[device newBufferWithLength:sizeof(int)*L
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>stats=[device newBufferWithLength:sizeof(uint64_t)*L*2
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>matrix_p=[device newBufferWithBytes:&params length:sizeof(params)
+      options:MTLResourceStorageModeShared];
+  id<MTLBuffer>ql_p=[device newBufferWithBytes:&ql_params length:sizeof(ql_params)
+      options:MTLResourceStorageModeShared];
+  if(!matrix||!d||!e||!u||!beta||!alphas||!p||!zr||!zc||!qmatrix||
+     !errors||!stats||!matrix_p||!ql_p)return 3;
+  id<MTLCommandBuffer>command=[command_queue commandBuffer];
+  id<MTLComputeCommandEncoder>h=[command computeCommandEncoder];
+  [h setComputePipelineState:complex_householder_pipeline];
+  [h setBuffer:matrix offset:0 atIndex:0];[h setBuffer:d offset:0 atIndex:1];
+  [h setBuffer:e offset:0 atIndex:2];[h setBuffer:u offset:0 atIndex:3];
+  [h setBuffer:beta offset:0 atIndex:4];[h setBuffer:alphas offset:0 atIndex:5];
+  [h setBuffer:p offset:0 atIndex:6];[h setBuffer:matrix_p offset:0 atIndex:7];
+  [h dispatchThreadgroups:MTLSizeMake(L,1,1)
+      threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+  [h endEncoding];
+  id<MTLComputeCommandEncoder>q=[command computeCommandEncoder];
+  [q setComputePipelineState:ql_parallel_pipeline];
+  [q setBuffer:d offset:0 atIndex:0];[q setBuffer:e offset:0 atIndex:1];
+  [q setBuffer:zr offset:0 atIndex:2];[q setBuffer:errors offset:0 atIndex:3];
+  [q setBuffer:stats offset:0 atIndex:4];[q setBuffer:ql_p offset:0 atIndex:5];
+  [q dispatchThreadgroups:MTLSizeMake(L,1,1)
+      threadsPerThreadgroup:MTLSizeMake(n>256?512:256,1,1)];
+  [q endEncoding];
+  id<MTLComputeCommandEncoder>prepare=[command computeCommandEncoder];
+  [prepare setComputePipelineState:complex_prepare_pipeline];
+  [prepare setBuffer:zr offset:0 atIndex:0];[prepare setBuffer:zc offset:0 atIndex:1];
+  [prepare setBuffer:matrix_p offset:0 atIndex:2];
+  [prepare dispatchThreads:MTLSizeMake(n*n,L,1)
+      threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256,n*n),1,1)];
+  [prepare endEncoding];
+  id<MTLComputeCommandEncoder>back=[command computeCommandEncoder];
+  [back setComputePipelineState:complex_backtransform_pipeline];
+  [back setBuffer:u offset:0 atIndex:0];[back setBuffer:beta offset:0 atIndex:1];
+  [back setBuffer:zc offset:0 atIndex:2];[back setBuffer:alphas offset:0 atIndex:3];
+  [back setBuffer:qmatrix offset:0 atIndex:4];[back setBuffer:u offset:0 atIndex:5];
+  [back setBuffer:matrix_p offset:0 atIndex:6];
+  [back dispatchThreadgroups:MTLSizeMake(L,1,1)
+      threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+  [back endEncoding];
+  [command commit];[command waitUntilCompleted];
+  if([command status]==MTLCommandBufferStatusError)return 4;
+  const float*dv=static_cast<const float*>([d contents]);
+  const gpuFloatComplex*zv=static_cast<const gpuFloatComplex*>([u contents]);
+  for(int batch=0;batch<L;++batch)for(int col=0;col<m;++col){
+    w[size_t(batch)*m+col]=dv[size_t(batch)*n+col];
+    for(int row=0;row<n;++row)
+      a[size_t(batch)*nm*n+row+size_t(col)*nm]=
+        zv[size_t(batch)*n*n+row+size_t(col)*n];
+  }
+  return 0;
 }
 

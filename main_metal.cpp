@@ -613,8 +613,13 @@ static int run_complex_test()
         reinterpret_cast<float *>(&workspace_size), nullptr, nullptr);
     std::vector<complex> workspace(
         workspace_size / sizeof(complex));
-    eigen_GPU_batch_CP(batch, nm, n, n, input.data(), values.data(),
-                       workspace.data(), nullptr);
+    if (std::getenv("EIGENG_COMPLEX_STAGED") != nullptr) {
+      if (eigen_GPU_batch_CP_staged(
+              batch,nm,n,n,input.data(),values.data()) != 0) return 2;
+    } else {
+      eigen_GPU_batch_CP(batch, nm, n, n, input.data(), values.data(),
+                         workspace.data(), nullptr);
+    }
 
     float maximum_residual = 0.0f;
     float maximum_orthogonality = 0.0f;
@@ -679,6 +684,7 @@ static int run_complex_benchmark()
       }
     }
     double best = 1.0e100;
+    double staged_best = 1.0e100;
     for (int sample = 0; sample < 5; ++sample) {
       std::vector<complex> matrix = input;
       std::vector<float> values(
@@ -693,9 +699,21 @@ static int run_complex_benchmark()
       best = std::min(best,
           std::chrono::duration<double>(
               std::chrono::steady_clock::now() - start).count());
+      std::vector<complex> staged_matrix = input;
+      std::vector<float> staged_values(
+          static_cast<size_t>(test.batch) * test.n);
+      const auto staged_start = std::chrono::steady_clock::now();
+      if (eigen_GPU_batch_CP_staged(
+              test.batch, nm, test.n, test.n, staged_matrix.data(),
+              staged_values.data()) != 0) return 1;
+      staged_best = std::min(staged_best,
+          std::chrono::duration<double>(
+              std::chrono::steady_clock::now() -
+              staged_start).count());
     }
-    std::printf("N=%3d L=%4d time=%.6fs\n",
-                test.n, test.batch, best);
+    std::printf("N=%3d L=%4d Jacobi=%.6fs staged=%.6fs ratio=%.2fx\n",
+                test.n, test.batch, best, staged_best,
+                best / staged_best);
   }
   return 0;
 }
@@ -795,6 +813,11 @@ int main(int argc, char **argv)
     return run_stress_test();
   if (argc == 2 && std::string(argv[1]) == "complex")
     return run_complex_test();
+  if (argc == 2 && std::string(argv[1]) == "complex-staged")
+    return [] {
+      setenv("EIGENG_COMPLEX_STAGED","1",1);
+      return run_complex_test();
+    }();
   if (argc == 2 && std::string(argv[1]) == "tune-jacobi")
     return run_jacobi_tuning();
   if (argc == 2 && std::string(argv[1]) == "bench-complex")

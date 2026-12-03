@@ -328,6 +328,9 @@ Makefile:
   complex eigenpairs after reverse reflector application and final phase
   correction. This is currently a validation path; production complex solves
   remain on Jacobi until staged back-transform performance is competitive.
+  `make TARGET=METAL test-complex-staged` validates the promoted GPU staged
+  complex pipeline through N=128. It is currently opt-in because Jacobi is
+  faster at all measured sizes (roughly 1.3x at N=4 and 5.6x at N=128).
   Jacobi defaults are 32 sweeps with tolerance 8*float-epsilon for real float
   and 4*float-epsilon for complex float. Override with
   EIGENG_METAL_REAL_TOL/SWEEPS and EIGENG_METAL_COMPLEX_TOL/SWEEPS.

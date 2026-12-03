@@ -38,14 +38,150 @@ kernel void eigen_complex_reflector_probe(
      for(uint r=0;r<len;++r)
        a[r+size_t(c)*nm]-=mul2(dotu*beta,u[r]);
    }
+
    // Right: A <- A H^H
    for(uint r=0;r<len;++r){
      float2 dotu=0;
      for(uint k=0;k<len;++k)dotu+=mul2(a[r+size_t(k)*nm],u[k]);
-     for(uint c=0;c<len;++c)
-       a[r+size_t(c)*nm]-=mul2(dotu,conj2(u[c]))*beta;
+     for(uint c=0;c<len;++c) a[r+size_t(c)*nm]-=mul2(dotu,conj2(u[c]))*beta;
    }
  }
  for(uint i=0;i<n;++i)d[i]=a[i+size_t(i)*nm].x;
  e[n-1]=0;
+}
+
+kernel void eigen_complex_householder_staged(
+    device float2 *a [[buffer(0)]],
+    device float *d [[buffer(1)]],
+    device float *e [[buffer(2)]],
+    device float2 *reflectors [[buffer(3)]],
+    device float *betas [[buffer(4)]],
+    device float2 *alphas [[buffer(5)]],
+    device float2 *work [[buffer(6)]],
+    constant params_t &params [[buffer(7)]],
+    uint lane [[thread_position_in_threadgroup]],
+    uint batch [[threadgroup_position_in_grid]])
+{
+  const uint n=params.n,nm=params.nm;
+  a+=size_t(batch)*nm*n;
+  d+=size_t(batch)*n;
+  e+=size_t(batch)*n;
+  reflectors+=size_t(batch)*n*n;
+  betas+=size_t(batch)*n;
+  alphas+=size_t(batch)*n;
+  work+=size_t(batch)*n*n;
+  if(lane!=0)return;
+  for(uint i=0;i<n;++i)a[i+size_t(i)*nm].y=0;
+  for(int col=int(n)-1;col>=1;--col){
+    const uint len=uint(col);
+    device float2 *u=reflectors+size_t(col-1)*n;
+    float norm2=0;
+    for(uint r=0;r<len;++r){u[r]=a[r+size_t(col)*nm];norm2+=dot(u[r],u[r]);}
+    const float last=length(u[len-1]);
+    const float2 phase=last==0?float2(1,0):u[len-1]/last;
+    const float norm=sqrt(norm2);
+    const float2 alpha=-norm*phase;
+    e[col-1]=norm;
+    alphas[col-1]=alpha;
+    if(norm2==0){betas[col-1]=0;continue;}
+    u[len-1]-=alpha;
+    float u2=0;
+    for(uint r=0;r<len;++r)u2+=dot(u[r],u[r]);
+    const float beta=2.0f/u2;
+    betas[col-1]=beta;
+    for(uint r=0;r<len;++r)
+      for(uint c=0;c<len;++c) {
+        float2 x=a[min(r,c)+size_t(max(r,c))*nm];
+        work[r+size_t(c)*n]=r<=c?x:conj2(x);
+      }
+    for(uint c=0;c<len;++c){
+      float2 projection=0;
+      for(uint r=0;r<len;++r)
+        projection+=mul2(conj2(u[r]),work[r+size_t(c)*n]);
+      for(uint r=0;r<len;++r)
+        work[r+size_t(c)*n]-=mul2(projection*beta,u[r]);
+    }
+    for(uint r=0;r<len;++r){
+      float2 projection=0;
+      for(uint c=0;c<len;++c)
+        projection+=mul2(work[r+size_t(c)*n],u[c]);
+      for(uint c=0;c<len;++c)
+        work[r+size_t(c)*n]-=mul2(projection,conj2(u[c]))*beta;
+    }
+    for(uint r=0;r<len;++r)
+      for(uint c=r;c<len;++c)
+        a[r+size_t(c)*nm]=work[r+size_t(c)*n];
+  }
+  for(uint i=0;i<n;++i)d[i]=a[i+size_t(i)*nm].x;
+  e[n-1]=0;
+}
+
+kernel void eigen_complex_prepare_staged(
+    device const float *real_z [[buffer(0)]],
+    device float2 *complex_z [[buffer(1)]],
+    constant params_t &params [[buffer(2)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint2 position [[thread_position_in_grid]])
+{
+  const size_t count=size_t(params.n)*params.n;
+  const uint index=position.x;
+  if(index>=count)return;
+  const uint batch=group.y;
+  complex_z[size_t(batch)*count+index]=
+      float2(real_z[size_t(batch)*count+index],0);
+}
+
+kernel void eigen_complex_backtransform_staged(
+    device const float2 *reflectors [[buffer(0)]],
+    device const float *betas [[buffer(1)]],
+    device const float2 *real_z [[buffer(2)]],
+    device const float2 *alphas [[buffer(3)]],
+    device float2 *q [[buffer(4)]],
+    device float2 *result [[buffer(5)]],
+    constant params_t &params [[buffer(6)]],
+    uint lane [[thread_position_in_threadgroup]],
+    uint batch [[threadgroup_position_in_grid]])
+{
+  const uint n=params.n;
+  reflectors+=size_t(batch)*n*n;
+  betas+=size_t(batch)*n;
+  real_z+=size_t(batch)*n*n;
+  alphas+=size_t(batch)*n;
+  q+=size_t(batch)*n*n;
+  result+=size_t(batch)*n*n;
+  for(uint index=lane;index<n*n;index+=256)
+    q[index]=(index%n==index/n)?float2(1,0):float2(0,0);
+  threadgroup_barrier(mem_flags::mem_device);
+  for(int col=int(n)-1;col>=1;--col){
+    for(uint row=lane;row<n;row+=256){
+      float2 projection=0;
+      for(int k=0;k<col;++k)
+        projection+=mul2(q[row+size_t(k)*n],
+            reflectors[k+size_t(col-1)*n]);
+      for(int c=0;c<col;++c)
+        q[row+size_t(c)*n]-=mul2(projection,
+            conj2(reflectors[c+size_t(col-1)*n]))*betas[col-1];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  if(lane==0){
+    for(int col=0;col<int(n);++col){
+      float2 phase=float2(1,0);
+      for(int i=0;i<col;++i){
+        float2 alpha=alphas[i];
+        phase=mul2(phase,conj2(alpha/length(alpha)));
+      }
+      for(int row=0;row<int(n);++row)
+        q[row+size_t(col)*n]=mul2(q[row+size_t(col)*n],phase);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  for(uint eig=lane;eig<n;eig+=256)
+    for(uint row=0;row<n;++row){
+      float2 value=0;
+      for(uint col=0;col<n;++col)
+        value+=mul2(q[row+size_t(col)*n],real_z[col+size_t(eig)*n]);
+      result[row+size_t(eig)*n]=value;
+    }
 }

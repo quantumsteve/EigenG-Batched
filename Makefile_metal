@@ -104,6 +104,9 @@ stress: a.out-metal
 test-complex: a.out-metal
 	./a.out-metal complex
 
+test-complex-staged: a.out-metal
+	./a.out-metal complex-staged
+
 bench-complex: a.out-metal
 	./a.out-metal bench-complex
 
@@ -111,7 +114,7 @@ tune-jacobi: a.out-metal
 	/usr/bin/time -p ./a.out-metal tune-jacobi
 
 check: test test-staged test-async test-async-pool test-routing probe \
-	reflector-complex stress \
+	reflector-complex test-complex-staged stress \
 	test-complex
 
 clean:
@@ -125,5 +128,5 @@ clean:
 		$(METALLIB) $(LIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
-	bench-crossover bench-warm bench-complex stress test-complex \
+	bench-crossover bench-warm bench-complex stress test-complex test-complex-staged \
 	tune-jacobi test-routing probe reflector-complex check clean
