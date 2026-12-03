@@ -634,6 +634,16 @@ static NSUInteger backtransform_group_count(const int n)
                                  columns_per_group);
 }
 
+// Threadgroups along x for eigen_complex_backtransform_staged: 256 threads
+// are 8 simdgroups, each owning 8 eigenvector columns for n <= 128 and 4
+// above (the kernel picks the same count from its rows per lane).
+static NSUInteger complex_backtransform_group_count(const int n)
+{
+  const int columns_per_group = 8 * (n <= 128 ? 8 : 4);
+  return static_cast<NSUInteger>((n + columns_per_group - 1) /
+                                 columns_per_group);
+}
+
 static NSUInteger ql_shared_bytes(const ql_staged_parameters &params)
 {
   const NSUInteger bytes = 4 * params.sweeps_per_pass * sizeof(float) *
@@ -1634,8 +1644,8 @@ eigen_GPU_batch_CP_staged(const int L, const int nm, const int n, const int m,
     [encoder setBuffer:buffers->alphas offset:0 atIndex:3];
     [encoder setBuffer:buffers->vectors offset:0 atIndex:4];
     [encoder setBuffer:buffers->matrix_parameters offset:0 atIndex:5];
-    // One simdgroup (32 threads) per eigenvector column; 8 per threadgroup.
-    [encoder dispatchThreadgroups:MTLSizeMake((n + 7) / 8, L, 1)
+    [encoder dispatchThreadgroups:MTLSizeMake(
+                                      complex_backtransform_group_count(n), L, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [encoder endEncoding];
   };

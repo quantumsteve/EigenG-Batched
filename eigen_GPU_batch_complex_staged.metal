@@ -185,16 +185,141 @@ kernel void eigen_complex_householder_staged(
 // Eigenvectors of A are Q D Z: Z the real (sorted) tridiagonal eigenvectors,
 // D = diag(phase_i) with phase_i = prod_{k<i} conj(alpha_k/|alpha_k|), and
 // Q = H_{n-1} ... H_1. Starting from Y = D Z, the reflectors are applied
-// directly, H_1 first, without forming Q.
+// directly, H_1 first, without forming Q. Reflector c (column c+1) is
+// u_c = reflectors(0:c, c), H = I - beta_c u_c u_c^H, nonzero in rows <= c.
 //
-// Each simdgroup owns one eigenvector column and keeps it in registers for
-// the whole reflector sequence: lane l holds rows l, l+32, ... (N <= 512,
-// simdgroup width 32). Columns are independent, so the grid is
-// (ceil(n / simdgroups per threadgroup), L) and no barrier is needed after
-// the phases.
+// The reflectors are applied in blocks of four, c = 4b .. 4b+3 (the last
+// block padded with identities), u_{4b} first. For one column y, with
+// s_q = u_q^H y and G_qp = u_q^H u_p,
+//   t_0 = beta_0 s_0,  t_q = beta_q (s_q - sum_{p<q} G_qp t_p),
+//   y <- y - sum_q t_q u_q,
+// so a block needs one simd_sum of two float4 (real and imaginary parts of
+// s) instead of four dependent reductions. Each threadgroup first computes
+// the phases and every block's G into threadgroup memory. Then each
+// simdgroup owns J columns, kept in registers for the whole sequence (lane
+// l holds rows l, l+32, ...), and each reflector element loaded serves all
+// J. A block touches rows <= 4b+3 only, so later row slots are skipped.
+// J is 8 for n <= 128 and 4 above (fewer registers per column); the host's
+// complex_backtransform_group_count mirrors this. The grid is
+// (ceil(n / (simdgroups per threadgroup * J)), L).
 constant uint BACKTRANSFORM_SIMD_WIDTH = 32;
-constant uint BACKTRANSFORM_ROWS_PER_LANE =
-    COMPLEX_STAGED_MAX_N / BACKTRANSFORM_SIMD_WIDTH;
+constant uint COMPLEX_BACKTRANSFORM_BLOCK = 4;
+constant uint COMPLEX_BACKTRANSFORM_MAX_BLOCKS =
+    COMPLEX_STAGED_MAX_N / COMPLEX_BACKTRANSFORM_BLOCK;
+
+struct complex_backtransform_block {
+  float4 beta;  // beta_0 .. beta_3 (0 for padding and zero reflectors)
+  float4 g0;    // G_10, G_20 (complex: x, y pairs)
+  float4 g1;    // G_30, G_21
+  float4 g2;    // G_31, G_32
+};
+
+// Row r of reflectors 4b .. 4b+3, split into real and imaginary parts: zero
+// below each reflector (rows > c) and for padding reflectors (c > n-2).
+inline void complex_backtransform_load(device const float2 *reflectors,
+                                       uint n, uint c0, uint r,
+                                       thread float4 &re, thread float4 &im)
+{
+  re = 0.0f;
+  im = 0.0f;
+  if (r >= n) return;
+  const uint last = n - 2;
+  for (uint q = 0; q < COMPLEX_BACKTRANSFORM_BLOCK; ++q) {
+    const uint c = c0 + q;
+    if (c <= last && r <= c) {
+      const float2 value = reflectors[r + size_t(c) * n];
+      re[q] = value.x;
+      im[q] = value.y;
+    }
+  }
+}
+
+template <uint S, uint J>
+inline void complex_backtransform_columns(
+    device const float2 *reflectors, device const float *real_z,
+    device float2 *result,
+    threadgroup const complex_backtransform_block *blocks,
+    threadgroup const float2 *phase, uint n, uint first_col, uint simd_lane)
+{
+  constexpr uint W = BACKTRANSFORM_SIMD_WIDTH;
+  float2 y[J][S];
+#pragma unroll
+  for (uint j = 0; j < J; ++j) {
+    const uint col = first_col + j;
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      const uint k = simd_lane + W * t;
+      y[j][t] = (col < n && k < n) ? phase[k] * real_z[k + size_t(col) * n]
+                                   : float2(0.0f);
+    }
+  }
+  const uint block_count = (n - 1 + COMPLEX_BACKTRANSFORM_BLOCK - 1) /
+                           COMPLEX_BACKTRANSFORM_BLOCK;
+  for (uint b = 0; b < block_count; ++b) {
+    const complex_backtransform_block c = blocks[b];
+    if (all(c.beta == 0.0f)) continue;  // uniform across the simdgroup
+    const uint c0 = b * COMPLEX_BACKTRANSFORM_BLOCK;
+    const uint top = c0 + COMPLEX_BACKTRANSFORM_BLOCK - 1;  // last row used
+    float4 s_re[J], s_im[J];
+#pragma unroll
+    for (uint j = 0; j < J; ++j) {
+      s_re[j] = 0.0f;
+      s_im[j] = 0.0f;
+    }
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      if (W * t > top) break;  // uniform
+      float4 u_re, u_im;
+      complex_backtransform_load(reflectors, n, c0, simd_lane + W * t,
+                                 u_re, u_im);
+#pragma unroll
+      for (uint j = 0; j < J; ++j) {
+        // conj(u) y
+        s_re[j] += u_re * y[j][t].x + u_im * y[j][t].y;
+        s_im[j] += u_re * y[j][t].y - u_im * y[j][t].x;
+      }
+    }
+#pragma unroll
+    for (uint j = 0; j < J; ++j) {
+      const float4 sr = simd_sum(s_re[j]);
+      const float4 si = simd_sum(s_im[j]);
+      // t_q = beta_q (s_q - sum_{p<q} G_qp t_p), complex.
+      const float2 t0 = c.beta.x * float2(sr.x, si.x);
+      const float2 t1 =
+          c.beta.y * (float2(sr.y, si.y) - mul2(c.g0.xy, t0));
+      const float2 t2 =
+          c.beta.z * (float2(sr.z, si.z) - mul2(c.g0.zw, t0) -
+                      mul2(c.g1.zw, t1));
+      const float2 t3 =
+          c.beta.w * (float2(sr.w, si.w) - mul2(c.g1.xy, t0) -
+                      mul2(c.g2.xy, t1) - mul2(c.g2.zw, t2));
+      s_re[j] = float4(t0.x, t1.x, t2.x, t3.x);
+      s_im[j] = float4(t0.y, t1.y, t2.y, t3.y);
+    }
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      if (W * t > top) break;  // uniform
+      float4 u_re, u_im;
+      complex_backtransform_load(reflectors, n, c0, simd_lane + W * t,
+                                 u_re, u_im);
+#pragma unroll
+      for (uint j = 0; j < J; ++j) {
+        // y -= sum_q u_q t_q
+        y[j][t].x -= dot(u_re, s_re[j]) - dot(u_im, s_im[j]);
+        y[j][t].y -= dot(u_re, s_im[j]) + dot(u_im, s_re[j]);
+      }
+    }
+  }
+#pragma unroll
+  for (uint j = 0; j < J; ++j) {
+    const uint col = first_col + j;
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      const uint k = simd_lane + W * t;
+      if (col < n && k < n) result[k + size_t(col) * n] = y[j][t];
+    }
+  }
+}
 
 kernel void eigen_complex_backtransform_staged(
     device const float2 *reflectors [[buffer(0)]],
@@ -209,6 +334,7 @@ kernel void eigen_complex_backtransform_staged(
     uint simd_groups [[simdgroups_per_threadgroup]],
     uint2 group [[threadgroup_position_in_grid]])
 {
+  constexpr uint W = BACKTRANSFORM_SIMD_WIDTH;
   const uint n = params.n;
   const uint lane = position.x;
   const uint batch = group.y;
@@ -218,6 +344,8 @@ kernel void eigen_complex_backtransform_staged(
   alphas += size_t(batch) * n;
   result += size_t(batch) * n * n;
   threadgroup float2 phase[COMPLEX_STAGED_MAX_N];
+  threadgroup complex_backtransform_block
+      blocks[COMPLEX_BACKTRANSFORM_MAX_BLOCKS];
 
   if (lane == 0) {
     float2 running = float2(1.0f, 0.0f);
@@ -228,39 +356,66 @@ kernel void eigen_complex_backtransform_staged(
       phase[i] = running;
     }
   }
+  const uint block_count =
+      n < 2 ? 0
+            : (n - 1 + COMPLEX_BACKTRANSFORM_BLOCK - 1) /
+                  COMPLEX_BACKTRANSFORM_BLOCK;
+  for (uint b = simd_group; b < block_count; b += simd_groups) {
+    const uint c0 = b * COMPLEX_BACKTRANSFORM_BLOCK;
+    const uint top = min(c0 + COMPLEX_BACKTRANSFORM_BLOCK - 1, n - 1);
+    // G_qp = u_q^H u_p for p < q: (1,0) (2,0) (3,0) (2,1) (3,1) (3,2).
+    float4 g0 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+    for (uint r = simd_lane; r <= top; r += W) {
+      float4 re, im;
+      complex_backtransform_load(reflectors, n, c0, r, re, im);
+      const float2 u0 = float2(re.x, im.x), u1 = float2(re.y, im.y);
+      const float2 u2 = float2(re.z, im.z), u3 = float2(re.w, im.w);
+      g0 += float4(mul2(conj2(u1), u0), mul2(conj2(u2), u0));
+      g1 += float4(mul2(conj2(u3), u0), mul2(conj2(u2), u1));
+      g2 += float4(mul2(conj2(u3), u1), mul2(conj2(u3), u2));
+    }
+    g0 = simd_sum(g0);
+    g1 = simd_sum(g1);
+    g2 = simd_sum(g2);
+    if (simd_lane == 0) {
+      float4 beta = 0.0f;
+      for (uint q = 0; q < COMPLEX_BACKTRANSFORM_BLOCK; ++q)
+        if (c0 + q <= n - 2) beta[q] = betas[c0 + q];
+      blocks[b].beta = beta;
+      blocks[b].g0 = g0;
+      blocks[b].g1 = g1;
+      blocks[b].g2 = g2;
+    }
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint eig = group.x * simd_groups + simd_group;
-  if (eig >= n) return;  // after the only barrier
-  constexpr uint W = BACKTRANSFORM_SIMD_WIDTH;
+  const uint simdgroup_index = group.x * simd_groups + simd_group;
   const uint slots = (n + W - 1) / W;
-  float2 y[BACKTRANSFORM_ROWS_PER_LANE];
-#pragma unroll
-  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-    const uint k = simd_lane + W * t;
-    y[t] = (t < slots && k < n) ? phase[k] * real_z[k + size_t(eig) * n]
-                                : float2(0.0f);
-  }
-  for (uint col = 1; col < n; ++col) {
-    const float beta = betas[col - 1];
-    if (beta == 0.0f) continue;  // uniform across the simdgroup
-    device const float2 *u = reflectors + size_t(col - 1) * n;
-    float2 projection = 0.0f;
-#pragma unroll
-    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-      const uint k = simd_lane + W * t;
-      if (t < slots && k < col) projection += mul2(conj2(u[k]), y[t]);
-    }
-    projection = beta * simd_sum(projection);
-#pragma unroll
-    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-      const uint k = simd_lane + W * t;
-      if (t < slots && k < col) y[t] -= mul2(u[k], projection);
-    }
-  }
-#pragma unroll
-  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-    const uint k = simd_lane + W * t;
-    if (t < slots && k < n) result[k + size_t(eig) * n] = y[t];
+  // Early returns come after the only barrier.
+  if (slots <= 1) {
+    if (simdgroup_index * 8 >= n) return;
+    complex_backtransform_columns<1, 8>(reflectors, real_z, result, blocks,
+                                        phase, n, simdgroup_index * 8,
+                                        simd_lane);
+  } else if (slots <= 2) {
+    if (simdgroup_index * 8 >= n) return;
+    complex_backtransform_columns<2, 8>(reflectors, real_z, result, blocks,
+                                        phase, n, simdgroup_index * 8,
+                                        simd_lane);
+  } else if (slots <= 4) {
+    if (simdgroup_index * 8 >= n) return;
+    complex_backtransform_columns<4, 8>(reflectors, real_z, result, blocks,
+                                        phase, n, simdgroup_index * 8,
+                                        simd_lane);
+  } else if (slots <= 8) {
+    if (simdgroup_index * 4 >= n) return;
+    complex_backtransform_columns<8, 4>(reflectors, real_z, result, blocks,
+                                        phase, n, simdgroup_index * 4,
+                                        simd_lane);
+  } else {
+    if (simdgroup_index * 4 >= n) return;
+    complex_backtransform_columns<16, 4>(reflectors, real_z, result, blocks,
+                                         phase, n, simdgroup_index * 4,
+                                         simd_lane);
   }
 }

@@ -351,7 +351,16 @@ Makefile:
   transformation. It reuses up to four pooled buffer sets of the same shape.
   Relative to the first staged version it is 1.4x-3.3x faster over that
   grid (for example N=128/L=64: 25 ms -> 11 ms; N=256/L=64: 188 ms ->
-  56 ms). Set EIGENG_METAL_PROFILE=1 to print GPU and wall time per stage.
+  56 ms). The back transformation applies the reflectors in blocks of
+  four, like the real one: each threadgroup forms the reflectors' complex
+  mutual dot products once, a block costs one simd_sum of the real and one
+  of the imaginary parts per column, each simdgroup updates 8 columns
+  (4 for N > 128) per reflector load, and row slots past a block's last
+  nonzero row are skipped. Back-transform GPU time fell from 2.9 ms to
+  0.44 ms at N=32/L=1024, 0.85 to 0.30 ms at N=64/L=64, 4.9 to 1.3 ms at
+  N=128/L=128 and 2.9 to 1.1 ms at N=256/L=16; whole calls from 6.3 to
+  3.7 ms, 3.9 to 2.0 ms, 11.6 to 8.0 ms and 15.5 to 13.7 ms.
+  Set EIGENG_METAL_PROFILE=1 to print GPU and wall time per stage.
   Run `make TARGET=METAL test-complex` to check complex Hermitian residuals,
   unitary eigenvectors, sorting, padded leading dimensions, and that poisoned
   lower triangles are not read; `make TARGET=METAL test-complex-staged` runs
