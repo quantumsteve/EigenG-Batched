@@ -475,6 +475,44 @@ static NSUInteger householder_shared_bytes(const int n)
   return (bytes + 15) / 16 * 16;
 }
 
+// eigen_complex_householder_staged: about 8192 threads over the batch
+// (8192 / L per matrix, a power of two), at least n and at most 8 n per
+// matrix and within 32 .. 512. Large batches keep more matrices resident
+// per core; small ones spread each matrix over more simdgroups. Measured on
+// an M5 Pro: at N=16/L=1024 32 threads take 0.20 ms against 0.56 ms with
+// 256, at N=96/L=8 512 take 0.34 ms against 0.51 ms with 128.
+static NSUInteger complex_householder_thread_count(const int n, const int L)
+{
+  auto floor_power_of_two = [](NSUInteger x) {
+    NSUInteger p = 1;
+    while (p * 2 <= x) p *= 2;
+    return p;
+  };
+  const NSUInteger lower = std::max<NSUInteger>(
+      32, floor_power_of_two(static_cast<NSUInteger>(n)));
+  const NSUInteger upper = std::min<NSUInteger>(
+      512, std::max<NSUInteger>(
+               32, floor_power_of_two(8 * static_cast<NSUInteger>(n))));
+  const NSUInteger wanted = std::clamp(
+      floor_power_of_two(std::max<NSUInteger>(
+          1, 8192 / static_cast<NSUInteger>(L))),
+      lower, upper);
+  const NSUInteger limit =
+      [complex_householder_pipeline maxTotalThreadsPerThreadgroup] / 32 * 32;
+  return std::min(wanted, limit);
+}
+
+// Threadgroup buffer 0 of eigen_complex_householder_staged:
+// (10 + 2 partials) n floats with partials = 8 for n <= 256 and 2 above
+// (complex_householder_partials), rounded up to 16 bytes.
+static NSUInteger complex_householder_shared_bytes(const int n)
+{
+  const NSUInteger partials = n <= 256 ? 8 : 2;
+  const NSUInteger bytes =
+      (10 + 2 * partials) * sizeof(float) * static_cast<NSUInteger>(n);
+  return (bytes + 15) / 16 * 16;
+}
+
 extern "C" int
 eigen_GPU_batch_householder_parallel_probe(const int nm, const int n,
                                            float *a, float *d, float *e)
@@ -1617,8 +1655,11 @@ eigen_GPU_batch_CP_staged(const int L, const int nm, const int n, const int m,
     [encoder setBuffer:buffers->betas offset:0 atIndex:4];
     [encoder setBuffer:buffers->alphas offset:0 atIndex:5];
     [encoder setBuffer:buffers->matrix_parameters offset:0 atIndex:6];
+    [encoder setThreadgroupMemoryLength:complex_householder_shared_bytes(n)
+                                atIndex:0];
     [encoder dispatchThreadgroups:MTLSizeMake(L, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(
+                                      complex_householder_thread_count(n, L), 1, 1)];
     [encoder endEncoding];
   };
   auto encode_ql = [&](id<MTLCommandBuffer> command) {
