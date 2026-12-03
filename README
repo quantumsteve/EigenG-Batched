@@ -318,10 +318,15 @@ Makefile:
     make -f Makefile_metal test-install PREFIX=$HOME/.local
 
   The backend selects among a cyclic-Jacobi Metal solver, a staged
-  Householder/QL Metal solver, and Accelerate LAPACK. Without overrides,
-  staged Metal is selected for N<=32 with L>=64, 33<=N<=64 with L>=32, and
-  65<=N<=128 with L>=8. Small batches use Metal Jacobi below N=128 and
-  Accelerate at N>=128. The implementation supports N <= 512 and computes all
+  Householder/QL Metal solver, and Accelerate LAPACK (ssyev below N=32,
+  ssyevd from N=32). Without overrides, real matrices use Metal Jacobi for
+  N<8 with L>=512 and for 8<=N<=32 with L>=128; staged Metal for 16<=N<24
+  with L>=64, 24<=N<64 with L>=32 and N>=64 with L>=16; and Accelerate
+  otherwise. These thresholds were measured on an Apple M5 Pro with
+  `make TARGET=METAL bench-real-crossover`, which times all four solvers
+  over an N x L grid; the previous rule was on average 14x slower than the
+  fastest solver over that grid (up to 200x for single small matrices).
+  The implementation supports N <= 512 and computes all
   eigenvalues/eigenvectors in ascending eigenvalue order. Only the upper
   triangle of a real matrix is referenced, on every route; the strictly lower
   triangle is never read. EIGENG_METAL_LIB selects a custom compiled metallib
@@ -422,7 +427,9 @@ Makefile:
   state, d/e, QL state, and eigenvectors.
   Set `EIGENG_METAL_CUTOFF=N` to use the staged Metal solver at that matrix
   size and above, or `EIGENG_METAL_MIN_BATCH=L` to require a minimum batch.
-  Setting either variable disables automatic routing for that process.
+  Setting either variable disables automatic routing for that process;
+  sizes and batches below the override use Metal Jacobi for N<128 and
+  Accelerate for N>=128.
   Compare both implementations with `make TARGET=METAL bench-staged`.
   Use `EIGENG_METAL_PROFILE=1` to print GPU and wall time for the staged
   Householder, QL, and back-transform passes. The first profile showed QL as
@@ -443,8 +450,7 @@ Makefile:
   38 ms, while preserving complex residual and unitarity tests.
   `EIGENG_METAL_MIN_BATCH` limits staged Metal to sufficiently large batches.
   `make TARGET=METAL bench-crossover` compares Jacobi, staged Metal, and
-  Accelerate. The measured crossover favors staged Metal at N=32/L=64 and
-  N=64/L=32, while small batches remain faster on Accelerate.
+  Accelerate at a few sizes; `bench-real-crossover` covers the full grid.
   `make TARGET=METAL stress` validates diagonal, repeated, clustered,
   ill-scaled, and padded-leading-dimension matrices through automatic routing.
   `eigen_GPU_batch_FP_staged_async` returns an opaque gpuJob_t for staged

@@ -1009,15 +1009,32 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
       return;
     }
   }
-  const bool use_automatic_staged =
-      automatic_policy &&
-      ((n <= 32 && L >= 64) ||
-       (n > 32 && n <= 64 && L >= 32) ||
-       (n > 64 && n <= 128 && L >= 8));
-  const bool use_overridden_staged =
-      !automatic_policy &&
-      n >= staged_cutoff && L >= staged_minimum_batch;
-  if (use_automatic_staged || use_overridden_staged) {
+  // Automatic routing (measured on an M5 Pro with bench-real-crossover):
+  // Accelerate for small batches, Metal Jacobi for small matrices in large
+  // batches, staged Metal otherwise. With EIGENG_METAL_CUTOFF or
+  // EIGENG_METAL_MIN_BATCH set, staged Metal is used at or above the given
+  // size and batch, and Jacobi (N < 128) or Accelerate (N >= 128) otherwise.
+  enum class real_route { staged, jacobi, accelerate };
+  real_route route;
+  if (automatic_policy) {
+    if (n < 8) {
+      route = L >= 512 ? real_route::jacobi : real_route::accelerate;
+    } else if (n <= 32 && L >= 128) {
+      route = real_route::jacobi;
+    } else if (n < 16) {
+      route = real_route::accelerate;
+    } else {
+      const int staged_batch = n < 24 ? 64 : n < 64 ? 32 : 16;
+      route = L >= staged_batch ? real_route::staged
+                                : real_route::accelerate;
+    }
+  } else if (n >= staged_cutoff && L >= staged_minimum_batch) {
+    route = real_route::staged;
+  } else {
+    route = n < 128 ? real_route::jacobi : real_route::accelerate;
+  }
+
+  if (route == real_route::staged) {
     const int status =
         eigen_GPU_batch_FP_staged(L, nm, n, m, a, w);
     if (status != 0) {
@@ -1026,38 +1043,56 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
     return;
   }
 
-  if (n >= 128) {
+  if (route == real_route::accelerate) {
+    // ssyev is faster below N=32, ssyevd (divide and conquer) from N=32.
+    const bool divide_and_conquer = n >= 32;
     char jobz = 'V';
     char uplo = 'U';
     int order = n;
     int leading_dimension = nm;
     int info = 0;
     int workspace_query = -1;
+    int integer_workspace_query = -1;
     float workspace_size = 0.0f;
-    float *scratch = &workspace_size;
-    ssyev_(&jobz, &uplo, &order, a, &leading_dimension, w, scratch,
-           &workspace_query, &info);
+    int integer_workspace_size = 0;
+    // ssyev(d) writes all n eigenvalues; w holds only m per matrix.
+    std::vector<float> eigenvalues(static_cast<size_t>(n));
+    if (divide_and_conquer) {
+      ssyevd_(&jobz, &uplo, &order, a, &leading_dimension, eigenvalues.data(),
+              &workspace_size, &workspace_query, &integer_workspace_size,
+              &integer_workspace_query, &info);
+    } else {
+      ssyev_(&jobz, &uplo, &order, a, &leading_dimension, eigenvalues.data(),
+             &workspace_size, &workspace_query, &info);
+    }
     if (info != 0) {
       set_status(EIGENG_ERROR_ARGUMENT);
       std::fprintf(stderr, "EigenG Accelerate error: workspace query %d\n",
                    info);
       return;
     }
-
     std::vector<float> lapack_workspace(
         static_cast<size_t>(std::max(1, static_cast<int>(workspace_size))));
-    // ssyev writes all n eigenvalues; w holds only m per matrix.
-    std::vector<float> eigenvalues(static_cast<size_t>(n));
+    std::vector<int> integer_workspace(
+        static_cast<size_t>(std::max(1, integer_workspace_size)));
     for (int batch = 0; batch < L; ++batch) {
       int lapack_workspace_size =
           static_cast<int>(lapack_workspace.size());
+      int integer_size = static_cast<int>(integer_workspace.size());
+      float *matrix = a + static_cast<size_t>(batch) * nm * n;
       info = 0;
-      ssyev_(&jobz, &uplo, &order,
-             a + static_cast<size_t>(batch) * nm * n, &leading_dimension,
-             eigenvalues.data(), lapack_workspace.data(),
-             &lapack_workspace_size, &info);
+      if (divide_and_conquer) {
+        ssyevd_(&jobz, &uplo, &order, matrix, &leading_dimension,
+                eigenvalues.data(), lapack_workspace.data(),
+                &lapack_workspace_size, integer_workspace.data(),
+                &integer_size, &info);
+      } else {
+        ssyev_(&jobz, &uplo, &order, matrix, &leading_dimension,
+               eigenvalues.data(), lapack_workspace.data(),
+               &lapack_workspace_size, &info);
+      }
       if (info != 0) {
-        // info > 0: ssyev's QL iteration failed to converge.
+        // info > 0: the LAPACK iteration failed to converge.
         set_status(info > 0 ? EIGENG_ERROR_CONVERGENCE
                             : EIGENG_ERROR_ARGUMENT, batch);
         std::fprintf(stderr, "EigenG Accelerate error: solve %d\n", info);

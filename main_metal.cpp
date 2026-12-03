@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -534,27 +535,29 @@ static int run_stress_test()
   return failed ? 1 : 0;
 }
 
+static std::vector<float> random_symmetric(std::mt19937 &generator, int batch,
+                                           int nm, int n, float scale);
+static bool check_real_batch(const std::vector<float> &original,
+                             const std::vector<float> &vectors,
+                             const std::vector<float> &values,
+                             int batch, int nm, int n, int m,
+                             bool verbose = true);
+
+// Both sides of each automatic real-routing threshold, with full residual
+// and orthogonality checks.
 static int run_routing_test()
 {
-  constexpr int sizes[] = {32, 64, 128, 256};
+  struct route { int n; int batch; };
+  constexpr route routes[] = {
+      {7, 511},  {7, 512},  {8, 127},  {8, 128},  {15, 127}, {16, 63},
+      {16, 64},  {23, 64},  {24, 31},  {24, 32},  {32, 128}, {33, 128},
+      {63, 31},  {64, 15},  {64, 16},  {128, 15}, {256, 16}};
   std::mt19937 generator(314159);
-  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
-  for (int n : sizes) {
-    const int batch =
-        n <= 32 ? 64 : (n <= 64 ? 32 : (n == 128 ? 8 : 4));
-    const int nm = n + (n & 1);
-    std::vector<float> matrix(
-        static_cast<size_t>(batch) * nm * n);
-    for (int col = 0; col < n; ++col) {
-      for (int row = 0; row <= col; ++row) {
-        const float value = distribution(generator);
-        for (int id = 0; id < batch; ++id) {
-          const size_t offset = static_cast<size_t>(id) * nm * n;
-          matrix[offset + row + static_cast<size_t>(col) * nm] = value;
-          matrix[offset + col + static_cast<size_t>(row) * nm] = value;
-        }
-      }
-    }
+  for (const route &test : routes) {
+    const int n = test.n, batch = test.batch, nm = n + (n & 1);
+    const std::vector<float> original =
+        random_symmetric(generator, batch, nm, n, 1.0f);
+    std::vector<float> matrix = original;
     std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
     size_t workspace_size = 0;
     eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(),
@@ -562,12 +565,13 @@ static int run_routing_test()
     std::vector<float> workspace(workspace_size / sizeof(float));
     eigen_GPU_batch_FP(batch, nm, n, n, matrix.data(),
                        eigenvalues.data(), workspace.data(), nullptr);
-    for (int id = 0; id < batch; ++id) {
-      const float *values =
-          eigenvalues.data() + static_cast<size_t>(id) * n;
-      if (!std::is_sorted(values, values + n)) return 1;
+    if (eigen_GPU_batch_last_status(nullptr) != EIGENG_SUCCESS ||
+        !check_real_batch(original, matrix, eigenvalues, batch, nm, n, n,
+                          true)) {
+      std::printf("automatic route N=%3d L=%3d FAILED\n", n, batch);
+      return 1;
     }
-    std::printf("automatic route N=%3d L=%2d ok\n", n, batch);
+    std::printf("automatic route N=%3d L=%3d ok\n", n, batch);
   }
   return 0;
 }
@@ -807,6 +811,94 @@ static int run_complex_crossover_benchmark()
   return 0;
 }
 
+// Times real Jacobi (N < 128 only), staged Metal, Accelerate ssyev and
+// ssyevd over an N x L grid (best of 5 after one warm-up call), to place the
+// routing crossover.
+static int run_real_crossover_benchmark()
+{
+  constexpr int sizes[] = {4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+  constexpr int batches[] = {1, 2, 4, 8, 16, 32, 64, 128, 256};
+  std::mt19937 generator(27182);
+  std::puts("real crossover: best of 5 (s); -1 = not available");
+  for (const int n : sizes) {
+    for (const int batch : batches) {
+      const int nm = n;
+      const std::vector<float> input =
+          random_symmetric(generator, batch, nm, n, 1.0f);
+      auto time = [&](auto &&solve) {
+        double best = 1.0e100;
+        for (int sample = 0; sample < 6; ++sample) {
+          std::vector<float> matrix = input;
+          std::vector<float> values(static_cast<size_t>(batch) * n);
+          const auto start = std::chrono::steady_clock::now();
+          if (!solve(matrix.data(), values.data())) return -1.0;
+          const double elapsed = std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - start).count();
+          if (sample > 0) best = std::min(best, elapsed);
+        }
+        return best;
+      };
+      const double jacobi = n >= 128 ? -1.0 : time([&](float *a, float *w) {
+        float flag = 0.0f;
+        // An explicit cutoff above 512 disables staged Metal; the
+        // remaining route for N < 128 is then Metal Jacobi.
+        setenv("EIGENG_METAL_CUTOFF", "513", 1);
+        eigen_GPU_batch_FP(batch, nm, n, n, a, w, &flag, nullptr);
+        unsetenv("EIGENG_METAL_CUTOFF");
+        return eigen_GPU_batch_last_status(nullptr) == EIGENG_SUCCESS;
+      });
+      const double staged = time([&](float *a, float *w) {
+        return eigen_GPU_batch_FP_staged(batch, nm, n, n, a, w) ==
+               EIGENG_SUCCESS;
+      });
+      auto lapack = [&](bool divide_and_conquer) {
+        return time([&](float *a, float *w) {
+          char jobz = 'V', uplo = 'U';
+          int order = n, lda = nm, info = 0, query = -1, iquery = -1;
+          float size_query = 0.0f;
+          int isize_query = 0;
+          if (divide_and_conquer)
+            ssyevd_(&jobz, &uplo, &order, a, &lda, w, &size_query, &query,
+                    &isize_query, &iquery, &info);
+          else
+            ssyev_(&jobz, &uplo, &order, a, &lda, w, &size_query, &query,
+                   &info);
+          if (info != 0) return false;
+          std::vector<float> work(static_cast<size_t>(
+              std::max(1, static_cast<int>(size_query))));
+          std::vector<int> iwork(static_cast<size_t>(std::max(1, isize_query)));
+          int lwork = static_cast<int>(work.size());
+          int liwork = static_cast<int>(iwork.size());
+          for (int id = 0; id < batch; ++id) {
+            float *matrix = a + static_cast<size_t>(id) * nm * n;
+            float *values = w + static_cast<size_t>(id) * n;
+            if (divide_and_conquer)
+              ssyevd_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
+                      &lwork, iwork.data(), &liwork, &info);
+            else
+              ssyev_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
+                     &lwork, &info);
+            if (info != 0) return false;
+          }
+          return true;
+        });
+      };
+      const double syev = lapack(false);
+      const double syevd = lapack(true);
+      auto rank = [](double t) { return t < 0 ? 1.0e100 : t; };
+      const double times[] = {jacobi, staged, syev, syevd};
+      const char *names[] = {"jacobi", "staged", "ssyev", "ssyevd"};
+      int winner = 0;
+      for (int i = 1; i < 4; ++i)
+        if (rank(times[i]) < rank(times[winner])) winner = i;
+      std::printf("N=%3d L=%3d jacobi=%.6f staged=%.6f ssyev=%.6f "
+                  "ssyevd=%.6f %s\n",
+                  n, batch, jacobi, staged, syev, syevd, names[winner]);
+    }
+  }
+  return 0;
+}
+
 static int run_complex_routing_test()
 {
   struct route {
@@ -960,7 +1052,7 @@ static bool check_real_batch(const std::vector<float> &original,
                              const std::vector<float> &vectors,
                              const std::vector<float> &values,
                              int batch, int nm, int n, int m,
-                             bool verbose = true)
+                             bool verbose)
 {
   const float epsilon = std::numeric_limits<float>::epsilon();
   for (int id = 0; id < batch; ++id) {
@@ -1035,6 +1127,18 @@ static bool check_complex_batch(const std::vector<complex> &original,
   return true;
 }
 
+// Selects a real route for the duration of a scope through the
+// EIGENG_METAL_CUTOFF override: 513 disables staged Metal (Jacobi below
+// N=128, Accelerate from N=128); 1 sends every size to staged Metal.
+// Set it before starting threads: setenv is not thread-safe.
+struct real_route_override {
+  explicit real_route_override(const char *cutoff)
+  {
+    setenv("EIGENG_METAL_CUTOFF", cutoff, 1);
+  }
+  ~real_route_override() { unsetenv("EIGENG_METAL_CUTOFF"); }
+};
+
 static int report(const char *name, bool ok)
 {
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
@@ -1051,13 +1155,13 @@ static int run_regression_test()
   float workspace_flag = 0.0f;  // any non-null wk selects the solve
   int failures = 0;
 
-  // N=2 with L>=64 routes to staged Metal, which used to reject n<3 and
-  // leave a and w untouched.
+  // Staged Metal used to reject n<3 and leave a and w untouched.
   {
     const int n = 2, nm = 3, batch = 64;
     std::vector<float> a = random_symmetric(generator, batch, nm, n, 1.0f);
     const std::vector<float> original = a;
     std::vector<float> w(static_cast<size_t>(batch) * n, NAN);
+    real_route_override staged("1");
     eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
                        nullptr);
     failures += report("real N=2 L=64 (staged route)",
@@ -1072,8 +1176,11 @@ static int run_regression_test()
       std::vector<float> a = random_symmetric(generator, batch, nm, n, scale);
       const std::vector<float> original = a;
       std::vector<float> w(static_cast<size_t>(batch) * n);
-      eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(),
-                         &workspace_flag, nullptr);
+      {
+        real_route_override jacobi("513");
+        eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(),
+                           &workspace_flag, nullptr);
+      }
       char name[96];
       std::snprintf(name, sizeof(name),
                     "real Jacobi N=%d scale=%g", n, scale);
@@ -1235,6 +1342,7 @@ static int run_regression_test()
         random_symmetric(generator, batch, nm, n, 1.0f);
     std::vector<float> a = input;
     std::vector<float> w(static_cast<size_t>(batch) * n);
+    real_route_override jacobi("513");
     setenv("EIGENG_METAL_REAL_SWEEPS", "1", 1);
     eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
                        nullptr);
@@ -1274,6 +1382,9 @@ static int run_regression_test()
         inputs[t] = random_symmetric(generator, shapes[t].batch,
                                      shapes[t].n + 1, shapes[t].n, 1.0f);
       std::vector<int> thread_ok(count, 1);
+      // The Jacobi shapes would otherwise route to Accelerate.
+      std::unique_ptr<real_route_override> jacobi;
+      if (!staged) jacobi = std::make_unique<real_route_override>("513");
       std::vector<std::thread> threads;
       for (int t = 0; t < count; ++t) {
         threads.emplace_back([&, t] {
@@ -1357,10 +1468,14 @@ static int run_regression_test()
   // Every real route must reference only the upper triangle; real Jacobi
   // used to read the lower one. NaN in the lower triangle must not leak.
   {
-    struct route { const char *name; int n; int batch; };
-    const route routes[] = {{"Jacobi", 16, 2}, {"Jacobi", 64, 2},
-                            {"staged", 2, 64}, {"staged", 32, 64},
-                            {"staged", 128, 8}, {"Accelerate", 128, 2}};
+    // cutoff: EIGENG_METAL_CUTOFF for the route, or null for automatic.
+    struct route { const char *name; int n; int batch; const char *cutoff; };
+    const route routes[] = {
+        {"Jacobi", 16, 2, "513"},     {"Jacobi", 64, 2, "513"},
+        {"staged", 2, 64, "1"},       {"staged", 32, 64, nullptr},
+        {"staged", 128, 8, "1"},      {"ssyev", 16, 2, nullptr},
+        {"ssyevd", 64, 2, nullptr},   {"ssyevd", 128, 2, nullptr},
+        {"auto Jacobi", 16, 128, nullptr}};
     for (const route &test : routes) {
       const int n = test.n, nm = n + 1, batch = test.batch;
       const std::vector<float> original =
@@ -1372,8 +1487,13 @@ static int run_regression_test()
             a[static_cast<size_t>(id) * nm * n + row +
               static_cast<size_t>(col) * nm] = NAN;
       std::vector<float> w(static_cast<size_t>(batch) * n);
-      eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &workspace_flag,
-                         nullptr);
+      {
+        std::unique_ptr<real_route_override> forced;
+        if (test.cutoff != nullptr)
+          forced = std::make_unique<real_route_override>(test.cutoff);
+        eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(),
+                           &workspace_flag, nullptr);
+      }
       std::vector<float> reference = original;
       for (int id = 0; id < batch; ++id)  // padding rows are not part of A
         for (int col = 0; col < n; ++col)
@@ -1631,6 +1751,8 @@ int main(int argc, char **argv)
     return run_jacobi_tuning();
   if (argc == 2 && std::string(argv[1]) == "bench-complex")
     return run_complex_benchmark();
+  if (argc == 2 && std::string(argv[1]) == "bench-real-crossover")
+    return run_real_crossover_benchmark();
   if (argc == 2 && std::string(argv[1]) == "bench-complex-crossover")
     return run_complex_crossover_benchmark();
   if (argc == 2 && std::string(argv[1]) == "test-complex-routing")

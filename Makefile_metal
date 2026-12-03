@@ -124,6 +124,9 @@ test-regression: a.out-metal
 bench-complex: a.out-metal
 	./a.out-metal bench-complex
 
+bench-real-crossover: a.out-metal
+	./a.out-metal bench-real-crossover
+
 bench-complex-crossover: a.out-metal
 	./a.out-metal bench-complex-crossover
 
@@ -166,6 +169,6 @@ clean:
 		$(METALLIB) $(PROBELIB) $(LIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
-	bench-crossover bench-warm bench-complex bench-complex-crossover stress test-complex test-complex-staged \
+	bench-crossover bench-warm bench-complex bench-complex-crossover bench-real-crossover stress test-complex test-complex-staged \
 	tune-jacobi test-routing test-regression probe reflector-complex check install uninstall \
 	test-install clean
