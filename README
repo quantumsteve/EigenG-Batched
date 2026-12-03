@@ -324,7 +324,10 @@ Makefile:
   lower triangles are not read.
   Run `make TARGET=METAL reflector-complex` to verify exact complex
   Householder metadata. It checks Q^H A Q against a phase-corrected real
-  tridiagonal, while preserving `beta`, `u`, and `alpha` separately.
+  tridiagonal, preserves `beta`, `u`, and `alpha`, and then validates complete
+  complex eigenpairs after reverse reflector application and final phase
+  correction. This is currently a validation path; production complex solves
+  remain on Jacobi until staged back-transform performance is competitive.
   Jacobi defaults are 32 sweeps with tolerance 8*float-epsilon for real float
   and 4*float-epsilon for complex float. Override with
   EIGENG_METAL_REAL_TOL/SWEEPS and EIGENG_METAL_COMPLEX_TOL/SWEEPS.
