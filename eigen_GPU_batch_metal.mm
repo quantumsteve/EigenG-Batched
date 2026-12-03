@@ -624,6 +624,16 @@ static ql_staged_parameters ql_parameters_for(const int n)
 // Threadgroup buffer 0 of eigen_ql_staged: the double-buffered rotations,
 // 4 sweeps_per_pass (n + 8) floats (n plus QL_PAD = 4 on each side),
 // rounded up to Metal's 16-byte granularity.
+// Threadgroups along x for eigen_backtransform_staged: 256 threads are 8
+// simdgroups, each owning 8 columns of z for 64 < n <= 256 and 4 otherwise
+// (the kernel picks the same count from its rows per lane).
+static NSUInteger backtransform_group_count(const int n)
+{
+  const int columns_per_group = 8 * ((n > 64 && n <= 256) ? 8 : 4);
+  return static_cast<NSUInteger>((n + columns_per_group - 1) /
+                                 columns_per_group);
+}
+
 static NSUInteger ql_shared_bytes(const ql_staged_parameters &params)
 {
   const NSUInteger bytes = 4 * params.sweeps_per_pass * sizeof(float) *
@@ -760,8 +770,8 @@ eigen_GPU_batch_backtransform_parallel_probe(const int nm, const int n,
   [encoder setBuffer:reflector_buffer offset:0 atIndex:0];
   [encoder setBuffer:vector_buffer offset:0 atIndex:1];
   [encoder setBuffer:parameter_buffer offset:0 atIndex:2];
-  // Same grid as the staged solver: one simdgroup per column of z.
-  [encoder dispatchThreadgroups:MTLSizeMake((n + 7) / 8, 1, 1)
+  // Same grid as the staged solver.
+  [encoder dispatchThreadgroups:MTLSizeMake(backtransform_group_count(n), 1, 1)
          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [encoder endEncoding];
   [command commit];
@@ -904,8 +914,7 @@ submit_staged_job(const int L, const int nm, const int n,
     [backtransform setBuffer:matrix offset:0 atIndex:0];
     [backtransform setBuffer:vectors offset:0 atIndex:1];
     [backtransform setBuffer:matrix_parameters offset:0 atIndex:2];
-    // One simdgroup (32 threads) per column of z; 8 per threadgroup.
-    [backtransform dispatchThreadgroups:MTLSizeMake((n + 7) / 8, L, 1)
+    [backtransform dispatchThreadgroups:MTLSizeMake(backtransform_group_count(n), L, 1)
                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [backtransform endEncoding];
   };

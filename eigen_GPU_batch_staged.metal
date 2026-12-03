@@ -650,14 +650,117 @@ kernel void eigen_ql_staged(
 // eigen_householder_staged), H_k = I - beta_k v v^T, beta_k = 2 / |v|^2;
 // a zero v is the identity.
 //
-// Each threadgroup first computes all beta_k into threadgroup memory. Then
-// each simdgroup owns one column of z and keeps it in registers for the
-// whole reflector sequence: lane l holds rows l, l+32, ... (N <= 512,
-// simdgroup width 32). The grid is (ceil(n / simdgroups per threadgroup), L).
+// The reflectors are applied in blocks of four, k = 4b .. 4b+3 (the last
+// block padded with identities). For one column y, with s_q = v_q . y and
+// G_pq = v_p . v_q, applying H_{4b+3}, ..., H_{4b} in turn is
+//   t_3 = beta_3 s_3,  t_q = beta_q (s_q - sum_{p>q} G_pq t_p),
+//   y <- y - sum_q t_q v_q,
+// so a block needs one simd_sum of a float4 instead of four dependent
+// reductions. Each threadgroup first computes beta and G of every block
+// into threadgroup memory. Then each simdgroup owns J columns of z, kept in
+// registers for the whole sequence (lane l holds rows l, l+32, ...), and
+// each reflector element loaded serves all J of them. J is 8 for
+// 64 < n <= 256 and 4 otherwise (more registers spill at n > 256; fewer
+// columns per threadgroup measured faster at n <= 64); the host's
+// backtransform_group_count mirrors this. The grid is
+// (ceil(n / (simdgroups per threadgroup * J)), L).
 constant uint BACKTRANSFORM_SIMD_WIDTH = 32;
 constant uint BACKTRANSFORM_MAX_N = 512;
-constant uint BACKTRANSFORM_ROWS_PER_LANE =
-    BACKTRANSFORM_MAX_N / BACKTRANSFORM_SIMD_WIDTH;
+constant uint BACKTRANSFORM_BLOCK = 4;
+constant uint BACKTRANSFORM_MAX_BLOCKS =
+    BACKTRANSFORM_MAX_N / BACKTRANSFORM_BLOCK;
+
+struct backtransform_block {
+  float4 beta;   // beta_0 .. beta_3 (0 for padding and zero reflectors)
+  float4 g0;     // G_01, G_02, G_03, G_12
+  float4 g1;     // G_13, G_23, -, -
+};
+
+// Row r of reflectors 4b .. 4b+3: zero above each reflector (rows <= k) and
+// for padding reflectors (k > n-3). Requires n >= 3.
+inline float4 backtransform_load(device const float *reflectors, uint nm,
+                                 uint n, uint k0, uint r)
+{
+  float4 v = 0.0f;
+  if (r < n) {
+    const uint last = n - 3;
+    if (r > k0 && k0 <= last) v.x = reflectors[r + size_t(k0) * nm];
+    if (r > k0 + 1 && k0 + 1 <= last)
+      v.y = reflectors[r + size_t(k0 + 1) * nm];
+    if (r > k0 + 2 && k0 + 2 <= last)
+      v.z = reflectors[r + size_t(k0 + 2) * nm];
+    if (r > k0 + 3 && k0 + 3 <= last)
+      v.w = reflectors[r + size_t(k0 + 3) * nm];
+  }
+  return v;
+}
+
+// S = rows per lane rounded up to a power of two (n <= 32 S); J = columns.
+template <uint S, uint J>
+inline void backtransform_columns(device const float *reflectors,
+                                  device float *z,
+                                  threadgroup const backtransform_block *blocks,
+                                  uint nm, uint n, uint first_col,
+                                  uint simd_lane)
+{
+  constexpr uint W = BACKTRANSFORM_SIMD_WIDTH;
+  float y[J][S];
+#pragma unroll
+  for (uint j = 0; j < J; ++j) {
+    const uint col = first_col + j;
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      const uint r = simd_lane + W * t;
+      y[j][t] = (col < n && r < n) ? z[r + size_t(col) * n] : 0.0f;
+    }
+  }
+  const uint block_count = (n - 2 + BACKTRANSFORM_BLOCK - 1) /
+                           BACKTRANSFORM_BLOCK;
+  for (int b = int(block_count) - 1; b >= 0; --b) {
+    const backtransform_block c = blocks[b];
+    if (all(c.beta == 0.0f)) continue;  // uniform across the simdgroup
+    const uint k0 = uint(b) * BACKTRANSFORM_BLOCK;
+    float4 s[J];
+#pragma unroll
+    for (uint j = 0; j < J; ++j) s[j] = 0.0f;
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      const float4 v =
+          backtransform_load(reflectors, nm, n, k0, simd_lane + W * t);
+#pragma unroll
+      for (uint j = 0; j < J; ++j) s[j] += v * y[j][t];
+    }
+#pragma unroll
+    for (uint j = 0; j < J; ++j) {
+      const float4 sum = simd_sum(s[j]);
+      float4 coefficient;
+      coefficient.w = c.beta.w * sum.w;
+      coefficient.z = c.beta.z * (sum.z - c.g1.y * coefficient.w);
+      coefficient.y = c.beta.y *
+          (sum.y - c.g1.x * coefficient.w - c.g0.w * coefficient.z);
+      coefficient.x = c.beta.x *
+          (sum.x - c.g0.z * coefficient.w - c.g0.y * coefficient.z -
+           c.g0.x * coefficient.y);
+      s[j] = coefficient;
+    }
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      const float4 v =
+          backtransform_load(reflectors, nm, n, k0, simd_lane + W * t);
+#pragma unroll
+      for (uint j = 0; j < J; ++j) y[j][t] -= dot(v, s[j]);
+    }
+  }
+#pragma unroll
+  for (uint j = 0; j < J; ++j) {
+    const uint col = first_col + j;
+#pragma unroll
+    for (uint t = 0; t < S; ++t) {
+      const uint r = simd_lane + W * t;
+      if (col < n && r < n) z[r + size_t(col) * n] = y[j][t];
+    }
+  }
+}
 
 kernel void eigen_backtransform_staged(
     device const float *reflectors [[buffer(0)]],
@@ -672,51 +775,55 @@ kernel void eigen_backtransform_staged(
   const uint nm = params.nm;
   const uint n = params.n;
   const uint batch = group.y;
+  if (n < 3) return;  // no reflectors: z is already the result (uniform)
   reflectors += size_t(batch) * nm * n;
   z += size_t(batch) * n * n;
-  threadgroup float beta[BACKTRANSFORM_MAX_N];
+  threadgroup backtransform_block blocks[BACKTRANSFORM_MAX_BLOCKS];
 
-  for (uint k = simd_group; k + 2 < n; k += simd_groups) {
-    float norm_squared = 0.0f;
-    for (uint r = k + 1 + simd_lane; r < n; r += W) {
-      const float value = reflectors[r + size_t(k) * nm];
-      norm_squared += value * value;
+  const uint block_count = (n - 2 + BACKTRANSFORM_BLOCK - 1) /
+                           BACKTRANSFORM_BLOCK;
+  for (uint b = simd_group; b < block_count; b += simd_groups) {
+    const uint k0 = b * BACKTRANSFORM_BLOCK;
+    float4 norm = 0.0f, g0 = 0.0f, g1 = 0.0f;
+    for (uint r = k0 + 1 + simd_lane; r < n; r += W) {
+      const float4 v = backtransform_load(reflectors, nm, n, k0, r);
+      norm += v * v;
+      g0 += float4(v.x * v.y, v.x * v.z, v.x * v.w, v.y * v.z);
+      g1 += float4(v.y * v.w, v.z * v.w, 0.0f, 0.0f);
     }
-    norm_squared = simd_sum(norm_squared);
-    if (simd_lane == 0)
-      beta[k] = norm_squared == 0.0f ? 0.0f : 2.0f / norm_squared;
+    norm = simd_sum(norm);
+    g0 = simd_sum(g0);
+    g1 = simd_sum(g1);
+    if (simd_lane == 0) {
+      blocks[b].beta = select(2.0f / norm, float4(0.0f), norm == 0.0f);
+      blocks[b].g0 = g0;
+      blocks[b].g1 = g1;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint col = group.x * simd_groups + simd_group;
-  if (col >= n) return;  // after the only barrier
+  const uint simdgroup_index = group.x * simd_groups + simd_group;
   const uint slots = (n + W - 1) / W;
-  float y[BACKTRANSFORM_ROWS_PER_LANE];
-#pragma unroll
-  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-    const uint r = simd_lane + W * t;
-    y[t] = (t < slots && r < n) ? z[r + size_t(col) * n] : 0.0f;
-  }
-  for (int k = int(n) - 3; k >= 0; --k) {
-    const float b = beta[k];
-    if (b == 0.0f) continue;  // uniform across the simdgroup
-    device const float *v = reflectors + size_t(k) * nm;  // rows k+1 .. n-1
-    float projection = 0.0f;
-#pragma unroll
-    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-      const uint r = simd_lane + W * t;
-      if (t < slots && r > uint(k) && r < n) projection += v[r] * y[t];
-    }
-    projection = b * simd_sum(projection);
-#pragma unroll
-    for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-      const uint r = simd_lane + W * t;
-      if (t < slots && r > uint(k) && r < n) y[t] -= v[r] * projection;
-    }
-  }
-#pragma unroll
-  for (uint t = 0; t < BACKTRANSFORM_ROWS_PER_LANE; ++t) {
-    const uint r = simd_lane + W * t;
-    if (t < slots && r < n) z[r + size_t(col) * n] = y[t];
+  // Early returns come after the only barrier.
+  if (slots <= 1) {
+    if (simdgroup_index * 4 >= n) return;
+    backtransform_columns<1, 4>(reflectors, z, blocks, nm, n,
+                                simdgroup_index * 4, simd_lane);
+  } else if (slots <= 2) {
+    if (simdgroup_index * 4 >= n) return;
+    backtransform_columns<2, 4>(reflectors, z, blocks, nm, n,
+                                simdgroup_index * 4, simd_lane);
+  } else if (slots <= 4) {
+    if (simdgroup_index * 8 >= n) return;
+    backtransform_columns<4, 8>(reflectors, z, blocks, nm, n,
+                                simdgroup_index * 8, simd_lane);
+  } else if (slots <= 8) {
+    if (simdgroup_index * 8 >= n) return;
+    backtransform_columns<8, 8>(reflectors, z, blocks, nm, n,
+                                simdgroup_index * 8, simd_lane);
+  } else {
+    if (simdgroup_index * 4 >= n) return;
+    backtransform_columns<16, 4>(reflectors, z, blocks, nm, n,
+                                 simdgroup_index * 4, simd_lane);
   }
 }

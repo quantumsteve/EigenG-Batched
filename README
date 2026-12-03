@@ -458,12 +458,21 @@ Makefile:
   to 1.6 ms at N=128/L=64, 30 ms to 8.4 ms at N=256/L=64 and 93 ms to
   23 ms at N=512/L=8, and the routing thresholds above moved toward staged
   Metal.
-  The back transformation computes each reflector's beta once per matrix and
-  gives each eigenvector column to one simdgroup, which keeps the column in
-  registers for the whole reflector sequence. Back-transform GPU time fell
-  from about 17 ms to 0.3 ms at N=256/L=64 and from 47 ms to 0.8 ms at
-  N=512/L=8; total staged time fell from about 57 ms to 40 ms and from
-  176 ms to 130 ms. The real routing thresholds are unchanged.
+  The back transformation keeps eigenvector columns in registers for the
+  whole reflector sequence (lane l holds rows l, l+32, ...). It applies the
+  reflectors in blocks of four, as the CUDA/HIP hhtr2sy does: each
+  threadgroup first forms every block's betas and the reflectors' mutual
+  dot products, so a block costs one float4 simd_sum per column instead of
+  four dependent reductions, and each simdgroup updates 4 columns (8 for
+  64 < N <= 256) per reflector load. Its row loop is specialized for the
+  rows per lane, instead of always running the 16 slots that N=512 needs.
+  Back-transform GPU time fell from 8.6 ms to 0.61 ms at N=32/L=4096,
+  8.8 ms to 0.84 ms at N=64/L=1024, 9.2 ms to 1.2 ms at N=128/L=256,
+  10.7 ms to 2.5 ms at N=256/L=64 and 6.3 ms to 3.6 ms at N=512/L=8; whole
+  calls fell from 16 ms to 8.1 ms, 16 ms to 8.3 ms, 18 ms to 10 ms and
+  26 ms to 18 ms in the first four cases. (Earlier notes here gave 0.3 ms
+  at N=256/L=64 for the previous one-reflector-per-reduction kernel; it
+  measured 10.7 ms.) The real routing thresholds are unchanged.
   The Householder pass now makes one coalesced sweep over the trailing upper
   triangle per step: simdgroups take columns, lanes take rows, and the same
   pass applies the previous step's rank-2 update and accumulates the next
