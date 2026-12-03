@@ -725,15 +725,16 @@ static int run_complex_benchmark()
 }
 
 
-// Times complex Jacobi, staged Metal and Accelerate cheev over an N x L grid
+// Times complex Jacobi, staged Metal, Accelerate cheev and cheevd over an
+// N x L grid
 // (best of 5 after one warm-up call), to place the routing crossover.
 static int run_complex_crossover_benchmark()
 {
   constexpr int sizes[] = {4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
-  constexpr int batches[] = {1, 2, 4, 8, 16, 32, 64, 128};
+  constexpr int batches[] = {1, 2, 4, 8, 16, 32, 64, 128, 256};
   std::mt19937 generator(31415);
   std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
-  std::puts("complex crossover: best of 5 (s); winner in last column");
+  std::puts("complex crossover: best of 5 (s); -1 = failed; winner last");
   for (const int n : sizes) {
     for (const int batch : batches) {
       const int nm = n;
@@ -774,38 +775,62 @@ static int run_complex_crossover_benchmark()
         return eigen_GPU_batch_CP_staged(batch, nm, n, n, a, w) ==
                EIGENG_SUCCESS;
       });
-      const double accelerate = time([&](complex *a, float *w) {
-        char jobz = 'V', uplo = 'U';
-        int order = n, lda = nm, info = 0, query = -1;
-        __LAPACK_float_complex size_query;
-        std::vector<float> rwork(static_cast<size_t>(std::max(1, 3 * n - 2)));
-        cheev_(&jobz, &uplo, &order,
-               reinterpret_cast<__LAPACK_float_complex *>(a), &lda, w,
-               &size_query, &query, rwork.data(), &info);
-        if (info != 0) return false;
-        std::vector<__LAPACK_float_complex> work(static_cast<size_t>(
-            std::max(1, static_cast<int>(reinterpret_cast<float *>(
-                                             &size_query)[0]))));
-        int lwork = static_cast<int>(work.size());
-        for (int id = 0; id < batch; ++id) {
-          cheev_(&jobz, &uplo, &order,
-                 reinterpret_cast<__LAPACK_float_complex *>(
-                     a + static_cast<size_t>(id) * nm * n),
-                 &lda, w + static_cast<size_t>(id) * n, work.data(), &lwork,
-                 rwork.data(), &info);
+      // Accelerate: cheev, or cheevd (divide and conquer).
+      auto lapack = [&](bool divide_and_conquer) {
+        return time([&](complex *a, float *w) {
+          char jobz = 'V', uplo = 'U';
+          int order = n, lda = nm, info = 0, query = -1;
+          __LAPACK_float_complex size_query;
+          float real_query = 0.0f;
+          int integer_query = 0;
+          std::vector<float> rwork0(static_cast<size_t>(3 * n));
+          if (divide_and_conquer)
+            cheevd_(&jobz, &uplo, &order, nullptr, &lda, nullptr, &size_query,
+                    &query, &real_query, &query, &integer_query, &query,
+                    &info);
+          else
+            cheev_(&jobz, &uplo, &order, nullptr, &lda, nullptr, &size_query,
+                   &query, rwork0.data(), &info);
           if (info != 0) return false;
-        }
-        return true;
-      });
+          std::vector<__LAPACK_float_complex> work(static_cast<size_t>(
+              std::max(1, static_cast<int>(reinterpret_cast<float *>(
+                                               &size_query)[0]))));
+          std::vector<float> rwork(static_cast<size_t>(
+              divide_and_conquer ? std::max(1, static_cast<int>(real_query))
+                                 : 3 * n));
+          std::vector<int> iwork(static_cast<size_t>(
+              divide_and_conquer ? std::max(1, integer_query) : 1));
+          for (int id = 0; id < batch; ++id) {
+            int lwork = static_cast<int>(work.size());
+            int lrwork = static_cast<int>(rwork.size());
+            int liwork = static_cast<int>(iwork.size());
+            auto *matrix = reinterpret_cast<__LAPACK_float_complex *>(
+                a + static_cast<size_t>(id) * nm * n);
+            float *values = w + static_cast<size_t>(id) * n;
+            if (divide_and_conquer)
+              cheevd_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
+                      &lwork, rwork.data(), &lrwork, iwork.data(), &liwork,
+                      &info);
+            else
+              cheev_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
+                     &lwork, rwork.data(), &info);
+            if (info != 0) return false;
+          }
+          return true;
+        });
+      };
+      const double cheev = lapack(false);
+      const double cheevd = lapack(true);
       // A failed solve reports -1 and never wins.
       auto rank = [](double t) { return t < 0 ? 1.0e100 : t; };
-      const char *winner =
-          rank(jacobi) <= rank(staged) && rank(jacobi) <= rank(accelerate)
-              ? "jacobi"
-          : rank(staged) <= rank(accelerate) ? "staged"
-                                             : "accelerate";
-      std::printf("N=%3d L=%3d jacobi=%.6f staged=%.6f accelerate=%.6f %s\n",
-                  n, batch, jacobi, staged, accelerate, winner);
+      const double times[] = {jacobi, staged, cheev, cheevd};
+      const char *names[] = {"jacobi", "staged", "cheev", "cheevd"};
+      int winner = 0;
+      for (int i = 1; i < 4; ++i)
+        if (rank(times[i]) < rank(times[winner])) winner = i;
+      std::printf("N=%3d L=%3d jacobi=%.6f staged=%.6f cheev=%.6f "
+                  "cheevd=%.6f %s\n",
+                  n, batch, jacobi, staged, cheev, cheevd, names[winner]);
     }
   }
   return 0;
@@ -907,8 +932,10 @@ static int run_complex_routing_test()
   };
   // Both sides of each automatic-routing threshold.
   constexpr route routes[] = {
-      {15, 255}, {15, 256}, {16, 31}, {16, 32}, {31, 32}, {32, 15},
-      {32, 16}, {63, 16}, {64, 7}, {64, 8}, {127, 8}, {128, 3}, {128, 4}};
+      {7, 128},   {8, 127},  {8, 128},   {24, 255}, {24, 256}, {25, 256},
+      {16, 31},   {16, 32},  {31, 32},   {32, 15},  {32, 16},  {47, 4},
+      {48, 4},    {63, 16},  {64, 7},    {64, 8},   {191, 7},  {191, 8},
+      {192, 3},   {192, 4}};
   for (const route &test : routes) {
     const int nm = test.n + (test.n & 1);
     std::vector<complex> matrix(

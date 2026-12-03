@@ -334,14 +334,15 @@ Makefile:
   Complex Hermitian matrices use the same column-major `nm` layout; only the
   upper triangle is read, diagonal imaginary parts are ignored, and returned
   eigenvalues are real float.
-  Complex matrices are routed among three solvers: the staged Householder/QL
-  Metal solver, Metal Jacobi, and Accelerate cheev. Without overrides,
-  staged Metal is selected for 16<=N<32 with L>=32, 32<=N<64 with L>=16,
-  64<=N<128 with L>=8 and N>=128 with L>=4; Metal Jacobi for N<16 with
-  L>=256; Accelerate otherwise. These thresholds were measured on an Apple
-  M5 Pro with `make TARGET=METAL bench-complex-crossover`, which times all
-  three over an N x L grid. Set EIGENG_COMPLEX_STAGED=1 to force staged
-  Metal or 0 to force Jacobi.
+  Complex matrices are routed among the staged Householder/QL Metal
+  solver, Metal Jacobi, and Accelerate (cheev below N=48, cheevd from N=48;
+  cheevd is 1.2x-1.5x faster there). Without overrides, Metal Jacobi is
+  selected for N<=24 with L>=256; staged Metal for 8<=N<16 with L>=128,
+  16<=N<32 with L>=32, 32<=N<64 with L>=16, 64<=N<192 with L>=8 and N>=192
+  with L>=4; Accelerate otherwise. These thresholds were measured on an
+  Apple M5 Pro with `make TARGET=METAL bench-complex-crossover`, which times
+  all four solvers over an N x L grid. Set EIGENG_COMPLEX_STAGED=1 to force
+  staged Metal or 0 to force Jacobi.
   The staged complex solver reduces the Hermitian matrix to a real
   tridiagonal one with reflectors H = I - beta u u^H (beta real) and a
   Hermitian rank-2 update, solves it with the real QL kernel, and applies

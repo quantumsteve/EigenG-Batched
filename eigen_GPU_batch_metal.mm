@@ -1247,12 +1247,14 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       (std::strcmp(complex_policy, "0") == 0 ||
        std::strcmp(complex_policy, "false") == 0);
   // Automatic routing (measured on an M5 Pro with bench-complex-crossover):
-  // staged Metal for batches large enough to fill the GPU, Metal Jacobi for
-  // very small matrices in very large batches, Accelerate cheev otherwise.
+  // Metal Jacobi for small matrices in very large batches, staged Metal for
+  // batches large enough to fill the GPU, Accelerate otherwise.
+  const bool automatic_jacobi = n <= 24 && L >= 256;
   const bool automatic_staged =
-      (n >= 16 && n < 32 && L >= 32) || (n >= 32 && n < 64 && L >= 16) ||
-      (n >= 64 && n < 128 && L >= 8) || (n >= 128 && L >= 4);
-  const bool automatic_jacobi = n < 16 && L >= 256;
+      !automatic_jacobi &&
+      ((n >= 8 && n < 16 && L >= 128) || (n >= 16 && n < 32 && L >= 32) ||
+       (n >= 32 && n < 64 && L >= 16) || (n >= 64 && n < 192 && L >= 8) ||
+       (n >= 192 && L >= 4));
   const bool use_staged =
       force_staged || (complex_policy == nullptr && automatic_staged);
   const bool use_jacobi =
@@ -1267,19 +1269,31 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
     return;
   }
   if (!use_jacobi) {
-    // Upper triangle only; cheev ignores the imaginary part of the diagonal.
+    // Upper triangle only; LAPACK ignores the imaginary part of the
+    // diagonal. cheev and cheevd (divide and conquer) are within about 10%
+    // of each other at N=32; cheevd is 1.2x-1.5x faster from N=48.
+    const bool divide_and_conquer = n >= 48;
     char jobz = 'V';
     char uplo = 'U';
     int order = n;
     int leading_dimension = nm;
     int info = 0;
-    int workspace_query = -1;
+    int query = -1;
     __LAPACK_float_complex workspace_size;
-    std::vector<float> real_workspace(static_cast<size_t>(3 * n - 2));
+    float real_workspace_size = 0.0f;
+    int integer_workspace_size = 0;
     std::vector<float> eigenvalues(static_cast<size_t>(n));
-    cheev_(&jobz, &uplo, &order, reinterpret_cast<__LAPACK_float_complex *>(a),
-           &leading_dimension, eigenvalues.data(), &workspace_size,
-           &workspace_query, real_workspace.data(), &info);
+    std::vector<float> cheev_real_workspace(static_cast<size_t>(3 * n - 2));
+    if (divide_and_conquer) {
+      cheevd_(&jobz, &uplo, &order, reinterpret_cast<__LAPACK_float_complex *>(a),
+              &leading_dimension, eigenvalues.data(), &workspace_size, &query,
+              &real_workspace_size, &query, &integer_workspace_size, &query,
+              &info);
+    } else {
+      cheev_(&jobz, &uplo, &order, reinterpret_cast<__LAPACK_float_complex *>(a),
+             &leading_dimension, eigenvalues.data(), &workspace_size, &query,
+             cheev_real_workspace.data(), &info);
+    }
     if (info != 0) {
       set_status(EIGENG_ERROR_ARGUMENT);
       std::fprintf(stderr, "EigenG Accelerate error: workspace query %d\n",
@@ -1289,14 +1303,30 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
     std::vector<__LAPACK_float_complex> lapack_workspace(static_cast<size_t>(
         std::max(1, static_cast<int>(
                         reinterpret_cast<const float *>(&workspace_size)[0]))));
+    std::vector<float> real_workspace =
+        divide_and_conquer
+            ? std::vector<float>(static_cast<size_t>(
+                  std::max(1, static_cast<int>(real_workspace_size))))
+            : std::move(cheev_real_workspace);
+    std::vector<int> integer_workspace(
+        static_cast<size_t>(std::max(1, integer_workspace_size)));
     for (int batch = 0; batch < L; ++batch) {
       int lapack_workspace_size = static_cast<int>(lapack_workspace.size());
+      int real_size = static_cast<int>(real_workspace.size());
+      int integer_size = static_cast<int>(integer_workspace.size());
+      auto *matrix = reinterpret_cast<__LAPACK_float_complex *>(
+          a + static_cast<size_t>(batch) * nm * n);
       info = 0;
-      cheev_(&jobz, &uplo, &order,
-             reinterpret_cast<__LAPACK_float_complex *>(
-                 a + static_cast<size_t>(batch) * nm * n),
-             &leading_dimension, eigenvalues.data(), lapack_workspace.data(),
-             &lapack_workspace_size, real_workspace.data(), &info);
+      if (divide_and_conquer) {
+        cheevd_(&jobz, &uplo, &order, matrix, &leading_dimension,
+                eigenvalues.data(), lapack_workspace.data(),
+                &lapack_workspace_size, real_workspace.data(), &real_size,
+                integer_workspace.data(), &integer_size, &info);
+      } else {
+        cheev_(&jobz, &uplo, &order, matrix, &leading_dimension,
+               eigenvalues.data(), lapack_workspace.data(),
+               &lapack_workspace_size, real_workspace.data(), &info);
+      }
       if (info != 0) {
         set_status(info > 0 ? EIGENG_ERROR_CONVERGENCE
                             : EIGENG_ERROR_ARGUMENT, batch);
