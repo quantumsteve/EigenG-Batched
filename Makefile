@@ -51,6 +51,15 @@ bench-warm:
 stress:
 	make -f $(MAKEFILE) stress
 
+install:
+	make -f $(MAKEFILE) install PREFIX=$(PREFIX)
+
+uninstall:
+	make -f $(MAKEFILE) uninstall PREFIX=$(PREFIX)
+
+test-install:
+	make -f $(MAKEFILE) test-install PREFIX=$(PREFIX)
+
 test-complex:
 	make -f $(MAKEFILE) test-complex
 

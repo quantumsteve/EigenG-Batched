@@ -7,6 +7,10 @@ LDFLAGS=-framework Metal -framework Foundation -framework Accelerate
 
 METALLIB=eigen_GPU_batch_metal.metallib
 LIB=libeigenGbatch-metal.a
+PREFIX?=/usr/local
+LIBDIR?=$(PREFIX)/lib
+INCLUDEDIR?=$(PREFIX)/include/eigeng
+DATADIR?=$(PREFIX)/share/eigeng
 
 all: $(LIB) $(METALLIB) a.out-metal
 
@@ -124,6 +128,26 @@ check: test test-staged test-async test-async-pool test-routing probe \
 	reflector-complex test-complex-staged test-complex-routing stress \
 	test-complex
 
+install: $(LIB) $(METALLIB)
+	install -d $(DESTDIR)$(LIBDIR) $(DESTDIR)$(INCLUDEDIR) $(DESTDIR)$(DATADIR)
+	install -m 0644 $(LIB) $(DESTDIR)$(LIBDIR)/$(LIB)
+	install -m 0644 $(METALLIB) $(DESTDIR)$(DATADIR)/$(METALLIB)
+	install -m 0644 eigen_GPU_batch.h eigen_GPU_batch.hpp \
+		gpu_arch.h scalar_traits.hpp complex_gpu.hpp \
+		$(DESTDIR)$(INCLUDEDIR)/
+
+test-install: install
+	$(MAKE) -C examples -f Makefile_metal clean run PREFIX=$(PREFIX)
+
+uninstall:
+	rm -f $(DESTDIR)$(LIBDIR)/$(LIB) \
+		$(DESTDIR)$(DATADIR)/$(METALLIB) \
+		$(DESTDIR)$(INCLUDEDIR)/eigen_GPU_batch.h \
+		$(DESTDIR)$(INCLUDEDIR)/eigen_GPU_batch.hpp \
+		$(DESTDIR)$(INCLUDEDIR)/gpu_arch.h \
+		$(DESTDIR)$(INCLUDEDIR)/scalar_traits.hpp \
+		$(DESTDIR)$(INCLUDEDIR)/complex_gpu.hpp
+
 clean:
 	rm -f a.out-metal main_metal.o eigen_GPU_batch_metal.o \
 		eigen_householder_probe eigen_householder_probe.o \
@@ -137,4 +161,5 @@ clean:
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
 	bench-crossover bench-warm bench-complex stress test-complex test-complex-staged \
-	tune-jacobi test-routing probe reflector-complex check clean
+	tune-jacobi test-routing probe reflector-complex check install uninstall \
+	test-install clean

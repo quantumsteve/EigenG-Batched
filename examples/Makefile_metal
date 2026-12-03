@@ -1,0 +1,20 @@
+PREFIX?=/usr/local
+CXX?=clang++
+
+CXXFLAGS=-std=c++17 -O3 -D__METAL__ \
+	-I$(PREFIX)/include/eigeng
+CXXFLAGS+=-DACCELERATE_NEW_LAPACK
+LDFLAGS=-L$(PREFIX)/lib -leigenGbatch-metal \
+	-framework Metal -framework Foundation -framework Accelerate
+
+metal_consumer: metal_consumer.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
+
+run: metal_consumer
+	EIGENG_METAL_LIB=$(PREFIX)/share/eigeng/eigen_GPU_batch_metal.metallib \
+		./metal_consumer
+
+clean:
+	rm -f metal_consumer
+
+.PHONY: run clean

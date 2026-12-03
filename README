@@ -308,6 +308,15 @@ Makefile:
 
     make TARGET=METAL check
 
+  Install the static library, public headers, and Metal shader library with:
+
+    make TARGET=METAL install PREFIX=$HOME/.local
+
+  The environment variable EIGENG_METAL_LIB must name the installed metallib
+  unless it remains beside the executable. The external example can be tested:
+
+    make -f Makefile_metal test-install PREFIX=$HOME/.local
+
   The backend selects among a cyclic-Jacobi Metal solver, a staged
   Householder/QL Metal solver, and Accelerate LAPACK. Without overrides,
   staged Metal is selected for N<=32 with L>=64, 33<=N<=64 with L>=32, and
