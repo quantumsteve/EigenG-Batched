@@ -2,6 +2,7 @@
 *.cu_o
 *.ptx
 *.a
+*.dylib
 *.s
 a.out
 a.out-*

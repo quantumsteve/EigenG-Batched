@@ -51,6 +51,12 @@ bench-warm:
 stress:
 	make -f $(MAKEFILE) stress
 
+dylib:
+	make -f $(MAKEFILE) dylib
+
+test-julia:
+	make -f $(MAKEFILE) test-julia
+
 install:
 	make -f $(MAKEFILE) install PREFIX=$(PREFIX)
 

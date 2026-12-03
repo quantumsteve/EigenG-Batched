@@ -317,6 +317,21 @@ Makefile:
 
     make -f Makefile_metal test-install PREFIX=$HOME/.local
 
+  Other languages can load a shared library instead. 'make TARGET=METAL
+  dylib' builds libeigenGbatch-metal.dylib next to the metallib, and
+  examples/eigeng_metal.jl wraps it for Julia with ccall:
+
+    include("examples/eigeng_metal.jl")
+    A = ...                    # nm x n x L Array{Float32} or Array{ComplexF32}
+    w = EigenGMetal.batched_eigen!(A)   # A now holds the eigenvectors
+
+  A Julia nm x n x L array already has the library's column-major batch
+  layout, and ComplexF32 matches gpuFloatComplex, so no copy is made. The
+  wrapper queries the workspace size, sets EIGENG_METAL_LIB (Julia's
+  executable directory does not hold the metallib), and turns
+  eigen_GPU_batch_last_status into a Julia error. 'make TARGET=METAL
+  test-julia' runs it against LinearAlgebra for float and complex batches.
+
   The backend selects among a cyclic-Jacobi Metal solver, a staged
   Householder/QL Metal solver, and Accelerate LAPACK (ssyev below N=32,
   ssyevd from N=32). Without overrides, real matrices use Metal Jacobi for

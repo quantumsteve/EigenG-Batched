@@ -8,6 +8,7 @@ LDFLAGS=-framework Metal -framework Foundation -framework Accelerate
 METALLIB=eigen_GPU_batch_metal.metallib
 PROBELIB=eigen_GPU_batch_metal_probes.metallib
 LIB=libeigenGbatch-metal.a
+DYLIB=libeigenGbatch-metal.dylib
 PREFIX?=/usr/local
 LIBDIR?=$(PREFIX)/lib
 INCLUDEDIR?=$(PREFIX)/include/eigeng
@@ -18,6 +19,16 @@ all: $(LIB) $(METALLIB) a.out-metal
 $(LIB): eigen_GPU_batch_metal.o
 	ar rcs $@ $^
 	ranlib $@
+
+# Shared library for foreign-function callers such as Julia's ccall
+# (examples/eigeng_metal.jl). It needs $(METALLIB) at run time, like $(LIB).
+dylib: $(DYLIB) $(METALLIB)
+
+$(DYLIB): eigen_GPU_batch_metal.o
+	$(CXX) -dynamiclib -install_name @rpath/$(DYLIB) -o $@ $^ $(LDFLAGS)
+
+test-julia: dylib
+	julia --startup-file=no examples/eigeng_metal.jl
 
 eigen_GPU_batch_metal.o: eigen_GPU_batch_metal.mm eigen_GPU_batch.h gpu_arch.h
 	$(CXX) $(OBJCXXFLAGS) -c -o $@ $<
@@ -166,9 +177,10 @@ clean:
 		eigen_GPU_batch_complex.air eigen_GPU_batch_complex_probe.air \
 		eigen_GPU_batch_complex_staged.air \
 		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
-		$(METALLIB) $(PROBELIB) $(LIB)
+		$(METALLIB) $(PROBELIB) $(LIB) $(DYLIB)
 
 .PHONY: all test test-staged test-async test-async-pool bench bench-staged \
 	bench-crossover bench-warm bench-complex bench-complex-crossover bench-real-crossover stress test-complex test-complex-staged \
 	tune-jacobi test-routing test-regression probe reflector-complex check install uninstall \
+	dylib test-julia \
 	test-install clean
