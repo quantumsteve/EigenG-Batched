@@ -484,10 +484,13 @@ Makefile:
   records only the phase of alpha. It previously failed for all N at 1e-18
   and for N>=64 at 1e18 (N=512 did not converge). Complex Jacobi scales the
   matrix by a power of two near 1/max|a_ij| before its sweeps (|a_pq| lost
-  accuracy to flushed denormals at 1e-18), and stops only when the next
-  sweep would skip every pair, so its convergence test can no longer
-  disagree with the rotation threshold (graded N=4 never converged before).
-  Neither change measurably affects time.
+  accuracy to flushed denormals at 1e-18). Neither change measurably
+  affects time.
+  Real and complex Jacobi stop when max|a_pq| <= tol sum|a_ii| or when the
+  next sweep would skip every pair. Before, only the first test was used,
+  and a pair could sit between it and the rotation threshold (skipped, yet
+  not converged): graded matrices for N=3..64 and some random N=4 batches
+  ran to the sweep limit and reported non-convergence. Time is unchanged.
   Complex Jacobi uses 64 threads and writes only the referenced upper
   triangle. This reduced representative N=128/L=4 time from about 62 ms to
   38 ms, while preserving complex residual and unitarity tests.

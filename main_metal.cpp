@@ -1458,6 +1458,41 @@ static int run_regression_test()
     }
   }
 
+  // Real Jacobi had the same mismatch between its convergence test and its
+  // rotation threshold: graded matrices for N=3..64 ran to max_sweeps and
+  // reported non-convergence.
+  {
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    setenv("EIGENG_METAL_CUTOFF", "513", 1);  // keep these on Jacobi
+    for (const int n : {4, 16}) {
+      const int nm = n, batch = 512;
+      std::vector<float> original(static_cast<size_t>(batch) * nm * n);
+      for (int id = 0; id < batch; ++id) {
+        float *matrix = original.data() + static_cast<size_t>(id) * nm * n;
+        for (int col = 0; col < n; ++col)
+          for (int row = 0; row <= col; ++row) {
+            const float value = distribution(generator) *
+                                std::pow(10.0f, -float(row + col));
+            matrix[row + static_cast<size_t>(col) * nm] = value;
+            matrix[col + static_cast<size_t>(row) * nm] = value;
+          }
+      }
+      std::vector<float> a = original;
+      std::vector<float> w(static_cast<size_t>(batch) * n);
+      float flag = 0.0f;
+      eigen_GPU_batch_FP(batch, nm, n, n, a.data(), w.data(), &flag, nullptr);
+      char name[96];
+      std::snprintf(name, sizeof(name), "real Jacobi graded N=%d L=%d", n,
+                    batch);
+      failures += report(name,
+                         eigen_GPU_batch_last_status(nullptr) ==
+                                 EIGENG_SUCCESS &&
+                             check_real_batch(original, a, w, batch, nm, n,
+                                              n));
+    }
+    unsetenv("EIGENG_METAL_CUTOFF");
+  }
+
   // eigen_GPU_batch_CP_staged is public and must reject invalid arguments
   // instead of dispatching with them.
   {

@@ -97,19 +97,32 @@ kernel void eigen_GPU_batch_CP_metal(
     const float scale = reduction[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float diagonal_mean = scale / float(n);
-    // Converged when the sweep below would skip every pair: the test uses
-    // the rotation threshold itself, so a pair can never sit between the
-    // two tests and stall the iteration.
+    // Converged when max|a_pq| <= tol scale, or when the sweep below would
+    // skip every pair. Without the second test a pair could sit between the
+    // two thresholds (skipped, yet not converged) and graded matrices ran to
+    // max_sweeps.
+    float local_max = 0.0f;
     float local_excess = 0.0f;
     for (uint col = 0; col < n; ++col) {
       const float acc = abs(a[col + size_t(col) * nm].x);
       for (uint row = lane; row < col; row += THREADS) {
         const float threshold = params.tolerance *
             (abs(a[row + size_t(row) * nm].x) + acc + diagonal_mean);
-        if (length(a[row + size_t(col) * nm]) > threshold)
-          local_excess = 1.0f;
+        const float magnitude = length(a[row + size_t(col) * nm]);
+        local_max = max(local_max, magnitude);
+        if (magnitude > threshold) local_excess = 1.0f;
       }
     }
+    reduction[lane] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
+      if (lane < stride) {
+        reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const bool small = reduction[0] <= params.tolerance * scale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     reduction[lane] = local_excess;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = THREADS / 2; stride != 0; stride >>= 1) {
@@ -121,7 +134,7 @@ kernel void eigen_GPU_batch_CP_metal(
     const bool any_rotation = reduction[0] != 0.0f;
     // Every lane must read the reductions before the next sweep rewrites them.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!any_rotation) {
+    if (small || !any_rotation) {
       converged = true;
       break;
     }

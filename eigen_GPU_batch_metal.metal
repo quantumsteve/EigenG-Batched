@@ -30,7 +30,6 @@ kernel void eigen_GPU_batch_FP_metal(
 
   threadgroup float reduction[METAL_THREADS];
   threadgroup int order[METAL_MAX_N];
-  threadgroup float maximum_off_diagonal;
 
   const uint n = params.n;
   const uint nm = params.nm;
@@ -50,28 +49,10 @@ kernel void eigen_GPU_batch_FP_metal(
   bool converged = false;
   // The test runs before each sweep and once more after the last one.
   for (uint sweep = 0; ; ++sweep) {
-    float local_max = 0.0f;
     float local_diagonal_norm = 0.0f;
     for (uint index = lane; index < n; index += METAL_THREADS) {
       local_diagonal_norm += abs(a[index + size_t(index) * nm]);
     }
-    for (uint col = 0; col < n; ++col) {
-      for (uint row = lane; row < col; row += METAL_THREADS) {
-        local_max = max(local_max, abs(a[row + size_t(col) * nm]));
-      }
-    }
-
-    reduction[lane] = local_max;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = METAL_THREADS / 2; stride != 0; stride >>= 1) {
-      if (lane < stride) {
-        reduction[lane] = max(reduction[lane], reduction[lane + stride]);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lane == 0) maximum_off_diagonal = reduction[0];
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     reduction[lane] = local_diagonal_norm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = METAL_THREADS / 2; stride != 0; stride >>= 1) {
@@ -81,18 +62,55 @@ kernel void eigen_GPU_batch_FP_metal(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Both tests are relative to the matrix scale (no absolute floor), so
-    // that matrices with a small norm are still diagonalized.
+    // Relative to the matrix scale (no absolute floor), so that matrices
+    // with a small norm are still diagonalized.
     const float scale = reduction[0];
-    const float maximum = maximum_off_diagonal;
+    // Every lane must read reduction[0] before it is rewritten.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float diagonal_mean = scale / float(n);
+
+    // Converged when max|a_pq| <= tol scale, or when the sweep below would
+    // skip every pair. Without the second test a pair could sit between the
+    // two thresholds (skipped, yet not converged) and graded matrices ran to
+    // max_sweeps.
+    float local_max = 0.0f;
+    float local_rotation = 0.0f;
+    for (uint col = 0; col < n; ++col) {
+      const float acc = abs(a[col + size_t(col) * nm]);
+      for (uint row = lane; row < col; row += METAL_THREADS) {
+        const float threshold = params.tolerance *
+            (abs(a[row + size_t(row) * nm]) + acc + diagonal_mean);
+        const float apq = abs(a[row + size_t(col) * nm]);
+        local_max = max(local_max, apq);
+        if (apq > threshold) local_rotation = 1.0f;
+      }
+    }
+    reduction[lane] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = METAL_THREADS / 2; stride != 0; stride >>= 1) {
+      if (lane < stride) {
+        reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const bool small = reduction[0] <= params.tolerance * scale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    reduction[lane] = local_rotation;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = METAL_THREADS / 2; stride != 0; stride >>= 1) {
+      if (lane < stride) {
+        reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const bool any_rotation = reduction[0] != 0.0f;
     // Every lane must read reduction[0] before the next sweep rewrites it.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (maximum <= params.tolerance * scale) {
+    if (small || !any_rotation) {
       converged = true;
       break;
     }
     if (sweep == params.max_sweeps) break;
-    const float diagonal_mean = scale / float(n);
 
     for (uint q = 1; q < n; ++q) {
       for (uint p = 0; p < q; ++p) {
