@@ -337,11 +337,14 @@ Makefile:
   Complex matrices are routed among the staged Householder/QL Metal
   solver, Metal Jacobi, and Accelerate (cheev below N=48, cheevd from N=48;
   cheevd is 1.2x-1.5x faster there). Without overrides, Metal Jacobi is
-  selected for N<16 with L>=256; staged Metal for 8<=N<16 with L>=128,
-  16<=N<24 with L>=32, 24<=N<48 with L>=16, 48<=N<96 with L>=8,
-  96<=N<256 with L>=4 and N>=256 with L>=2; Accelerate otherwise. These thresholds were measured on an
-  Apple M5 Pro with `make TARGET=METAL bench-complex-crossover`, which times
-  all four solvers over an N x L grid. Set EIGENG_COMPLEX_STAGED=1 to force
+  selected for N<8 with L>=256; staged Metal for 8<=N<16 with L>=128,
+  16<=N<24 with L>=32, 24<=N<48 with L>=16, 48<=N<128 with L>=4 and
+  N>=128 with L>=2; Accelerate otherwise. These thresholds were measured
+  on an Apple M5 Pro with `make TARGET=METAL bench-complex-crossover`,
+  which times all four solvers over an N x L grid. After the fused complex
+  Householder and blocked back transformation, staged Metal took over
+  8<=N<16 from Jacobi (1.5x-2x faster) and moved down to L=4 for
+  48<=N<96 and L=2 for 128<=N<256; Accelerate still wins at L=1. Set EIGENG_COMPLEX_STAGED=1 to force
   staged Metal or 0 to force Jacobi.
   The staged complex solver reduces the Hermitian matrix to a real
   tridiagonal one with reflectors H = I - beta u u^H (beta real) and a

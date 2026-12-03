@@ -1390,14 +1390,20 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       (std::strcmp(complex_policy, "0") == 0 ||
        std::strcmp(complex_policy, "false") == 0);
   // Automatic routing (measured on an M5 Pro with bench-complex-crossover):
-  // Metal Jacobi for small matrices in very large batches, staged Metal for
-  // batches large enough to fill the GPU, Accelerate otherwise.
-  const bool automatic_jacobi = n < 16 && L >= 256;
+  // Metal Jacobi for N < 8 in very large batches, staged Metal for batches
+  // large enough to fill the GPU, Accelerate otherwise. Since the fused
+  // complex Householder and blocked back transformation, staged is 1.5x-2x
+  // faster than Jacobi from N=8 (N=8/L=1024: 0.59 ms against 1.06 ms) and
+  // ties it at N=4; it beats Accelerate from L=4 at N=48..127
+  // (N=64/L=4: 0.81 ms against 0.98 ms) and from L=2 at N >= 128
+  // (N=128/L=2: 2.34 ms against 2.53 ms). Accelerate keeps L=1 (N=512:
+  // 39 ms against 42 ms) and N=96/L=2.
+  const bool automatic_jacobi = n < 8 && L >= 256;
   const bool automatic_staged =
       !automatic_jacobi &&
       ((n >= 8 && n < 16 && L >= 128) || (n >= 16 && n < 24 && L >= 32) ||
-       (n >= 24 && n < 48 && L >= 16) || (n >= 48 && n < 96 && L >= 8) ||
-       (n >= 96 && n < 256 && L >= 4) || (n >= 256 && L >= 2));
+       (n >= 24 && n < 48 && L >= 16) || (n >= 48 && n < 128 && L >= 4) ||
+       (n >= 128 && L >= 2));
   const bool use_staged =
       force_staged || (complex_policy == nullptr && automatic_staged);
   const bool use_jacobi =
