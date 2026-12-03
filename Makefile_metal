@@ -26,6 +26,9 @@ eigen_GPU_batch_staged.air: eigen_GPU_batch_staged.metal
 eigen_GPU_batch_complex.air: eigen_GPU_batch_complex.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
+eigen_GPU_batch_complex_staged.air: eigen_GPU_batch_complex_staged.metal
+	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
+
 eigen_GPU_batch_complex_probe.air: eigen_GPU_batch_complex_probe.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
@@ -38,10 +41,11 @@ eigen_GPU_batch_ql_probe.air: eigen_GPU_batch_ql_probe.metal
 eigen_GPU_batch_backtransform_probe.air: eigen_GPU_batch_backtransform_probe.metal
 	$(XCRUN) metal -O3 -std=macos-metal2.4 -c $< -o $@
 
-$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_complex.air eigen_GPU_batch_complex_probe.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
+$(METALLIB): eigen_GPU_batch_metal.air eigen_GPU_batch_staged.air eigen_GPU_batch_complex.air eigen_GPU_batch_complex_staged.air eigen_GPU_batch_complex_probe.air eigen_GPU_batch_householder_probe.air eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air
 	$(XCRUN) metallib eigen_GPU_batch_metal.air \
 		eigen_GPU_batch_staged.air \
 		eigen_GPU_batch_complex.air \
+		eigen_GPU_batch_complex_staged.air \
 		eigen_GPU_batch_complex_probe.air \
 		eigen_GPU_batch_householder_probe.air \
 		eigen_GPU_batch_ql_probe.air \
@@ -127,6 +131,7 @@ clean:
 		eigen_GPU_batch_metal.air eigen_GPU_batch_householder_probe.air \
 		eigen_GPU_batch_staged.air \
 		eigen_GPU_batch_complex.air eigen_GPU_batch_complex_probe.air \
+		eigen_GPU_batch_complex_staged.air \
 		eigen_GPU_batch_ql_probe.air eigen_GPU_batch_backtransform_probe.air \
 		$(METALLIB) $(LIB)
 
