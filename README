@@ -320,12 +320,16 @@ Makefile:
   The backend selects among a cyclic-Jacobi Metal solver, a staged
   Householder/QL Metal solver, and Accelerate LAPACK (ssyev below N=32,
   ssyevd from N=32). Without overrides, real matrices use Metal Jacobi for
-  N<8 with L>=512, 8<=N<16 with L>=128 and 16<=N<=24 with L>=256; staged
-  Metal for 16<=N<32 with L>=32, 32<=N<64 with L>=16 and N>=64 with L>=8;
-  and Accelerate otherwise. These thresholds were measured on an Apple M5 Pro with
+  N<8 with L>=512; staged Metal for 8<=N<16 with L>=128, 16<=N<24 with
+  L>=32, 24<=N<48 with L>=16 and N>=48 with L>=8; and Accelerate
+  otherwise. These thresholds were measured on an Apple M5 Pro with
   `make TARGET=METAL bench-real-crossover`, which times all four solvers
-  over an N x L grid; the previous rule was on average 14x slower than the
-  fastest solver over that grid (up to 200x for single small matrices).
+  over an N x L grid; the first measured rule replaced one that was on
+  average 14x slower than the fastest solver over that grid (up to 200x
+  for single small matrices). After the blocked back transformation and
+  batch-sized Householder threadgroups, staged Metal took over 8<=N<=24
+  from Jacobi (N=24/L=1024: 1.1 ms against 2.0 ms) and moved down to L=16
+  for 24<=N<32 and L=8 for 48<=N<64.
   The implementation supports N <= 512 and computes all
   eigenvalues/eigenvectors in ascending eigenvalue order. Only the upper
   triangle of a real matrix is referenced, on every route; the strictly lower

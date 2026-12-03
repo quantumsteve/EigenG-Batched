@@ -550,9 +550,9 @@ static int run_routing_test()
   struct route { int n; int batch; };
   constexpr route routes[] = {
       {7, 511},  {7, 512},  {8, 127},  {8, 128},  {15, 127}, {15, 128},
-      {16, 31},  {16, 32},  {16, 255}, {16, 256}, {24, 256}, {25, 256},
-      {31, 31},  {31, 32},  {32, 15},  {32, 16},  {63, 15},  {63, 16},
-      {64, 7},   {64, 8},   {128, 7},  {256, 8}};
+      {16, 31},  {16, 32},  {16, 256}, {23, 31},  {23, 32},  {24, 15},
+      {24, 16},  {47, 15},  {47, 16},  {48, 7},   {48, 8},   {64, 7},
+      {64, 8},   {128, 7},  {256, 8}};
   std::mt19937 generator(314159);
   for (const route &test : routes) {
     const int n = test.n, batch = test.batch, nm = n + (n & 1);
@@ -1651,7 +1651,7 @@ static int run_regression_test()
         {"staged", 2, 64, "1"},       {"staged", 32, 64, nullptr},
         {"staged", 128, 8, "1"},      {"ssyev", 16, 2, nullptr},
         {"ssyevd", 64, 2, nullptr},   {"ssyevd", 128, 2, nullptr},
-        {"auto Jacobi", 16, 256, nullptr}};
+        {"auto Jacobi", 4, 512, nullptr}};
     for (const route &test : routes) {
       const int n = test.n, nm = n + 1, batch = test.batch;
       const std::vector<float> original =

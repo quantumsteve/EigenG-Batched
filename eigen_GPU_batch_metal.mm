@@ -1152,8 +1152,13 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
     }
   }
   // Automatic routing (measured on an M5 Pro with bench-real-crossover):
-  // Accelerate for small batches, Metal Jacobi for small matrices in large
-  // batches, staged Metal otherwise. With EIGENG_METAL_CUTOFF or
+  // Accelerate for small batches, Metal Jacobi for N < 8 in very large
+  // batches, staged Metal otherwise. Since the blocked back transformation
+  // and batch-sized Householder threadgroups, staged beats Jacobi from N=8
+  // (N=8/L=128: 0.21 ms against 0.25 ms; N=24/L=1024: 1.1 ms against
+  // 2.0 ms) and Accelerate from L=16 at N=24..47 and L=8 at N >= 48
+  // (N=48/L=8: 0.51 ms against 0.59 ms). Accelerate keeps L <= 4 (N=512/L=4:
+  // 33 ms against 37 ms). With EIGENG_METAL_CUTOFF or
   // EIGENG_METAL_MIN_BATCH set, staged Metal is used at or above the given
   // size and batch, and Jacobi (N < 128) or Accelerate (N >= 128) otherwise.
   enum class real_route { staged, jacobi, accelerate };
@@ -1161,12 +1166,9 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
   if (automatic_policy) {
     if (n < 8) {
       route = L >= 512 ? real_route::jacobi : real_route::accelerate;
-    } else if (n < 16) {
-      route = L >= 128 ? real_route::jacobi : real_route::accelerate;
-    } else if (n <= 24 && L >= 256) {
-      route = real_route::jacobi;
     } else {
-      const int staged_batch = n < 32 ? 32 : n < 64 ? 16 : 8;
+      const int staged_batch =
+          n < 16 ? 128 : n < 24 ? 32 : n < 48 ? 16 : 8;
       route = L >= staged_batch ? real_route::staged
                                 : real_route::accelerate;
     }
