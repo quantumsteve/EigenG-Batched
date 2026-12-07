@@ -70,13 +70,13 @@ probe: eigen_householder_probe
 	./eigen_householder_probe
 
 eigen_householder_probe: eigen_householder_probe.o $(LIB) $(METALLIB) $(PROBELIB)
-	$(CXX) -o $@ eigen_householder_probe.o -L. -leigenGbatch-metal $(LDFLAGS)
+	$(CXX) -o $@ eigen_householder_probe.o $(LIB) $(LDFLAGS)
 
 eigen_householder_probe.o: eigen_householder_probe.cpp eigen_GPU_batch.h
 	$(CXX) $(CXXFLAGS) -DEIGENG_METAL_PROBES -c -o $@ $<
 
 complex_reflector_probe: complex_reflector_probe.o $(LIB) $(METALLIB) $(PROBELIB)
-	$(CXX) -o $@ complex_reflector_probe.o -L. -leigenGbatch-metal $(LDFLAGS)
+	$(CXX) -o $@ complex_reflector_probe.o $(LIB) $(LDFLAGS)
 
 complex_reflector_probe.o: complex_reflector_probe.cpp eigen_GPU_batch.h
 	$(CXX) $(CXXFLAGS) -DEIGENG_METAL_PROBES -c -o $@ $<
@@ -85,7 +85,7 @@ reflector-complex: complex_reflector_probe
 	./complex_reflector_probe
 
 a.out-metal: main_metal.o $(LIB) $(METALLIB)
-	$(CXX) -o $@ main_metal.o -L. -leigenGbatch-metal $(LDFLAGS)
+	$(CXX) -o $@ main_metal.o $(LIB) $(LDFLAGS)
 
 main_metal.o: main_metal.cpp eigen_GPU_batch.h
 	$(CXX) $(CXXFLAGS) -c -o $@ $<

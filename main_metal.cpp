@@ -2,15 +2,19 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 
 #include "eigen_GPU_batch.h"
 
@@ -237,8 +241,39 @@ static std::vector<float> make_stress_matrix(int n, int nm,
   return matrix;
 }
 
+// Runs solve(first, last) over contiguous chunks of [0, batch) on the CPU
+// cores, about four chunks per core, as the library's Accelerate route does.
+// Each call owns its LAPACK workspace. Returns false if any chunk fails.
+static bool cpu_parallel(int batch,
+                         const std::function<bool(int, int)> &solve)
+{
+  const int cores =
+      std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  const int target = std::max(1, std::min(batch, 4 * cores));
+  struct context {
+    const std::function<bool(int, int)> *solve;
+    int batch;
+    int chunk;
+    std::mutex lock;
+    bool ok;
+  } shared = {&solve, batch, (batch + target - 1) / target, {}, true};
+  const int chunks = (batch + shared.chunk - 1) / shared.chunk;
+  dispatch_apply_f(static_cast<size_t>(chunks), DISPATCH_APPLY_AUTO, &shared,
+                   [](void *opaque, size_t k) {
+    auto *c = static_cast<context *>(opaque);
+    const int first = static_cast<int>(k) * c->chunk;
+    if (!(*c->solve)(first, std::min(c->batch, first + c->chunk))) {
+      std::lock_guard<std::mutex> guard(c->lock);
+      c->ok = false;
+    }
+  });
+  return shared.ok;
+}
+
+// Accelerate ssyev over the batch, on one core or (parallel) on all of them.
 static double accelerate_solve(int batch, int nm, int n,
-                               const std::vector<float> &original)
+                               const std::vector<float> &original,
+                               bool parallel = true)
 {
   std::vector<float> matrix = original;
   std::vector<float> eigenvalues(static_cast<size_t>(batch) * n);
@@ -252,19 +287,27 @@ static double accelerate_solve(int batch, int nm, int n,
   ssyev_(&jobz, &uplo, &order, matrix.data(), &leading_dimension,
          eigenvalues.data(), &workspace_query, &lwork_query, &info);
   if (info != 0) return -1.0;
-  std::vector<float> workspace(
-      static_cast<size_t>(std::max(1, static_cast<int>(workspace_query))));
+  const int workspace_length =
+      std::max(1, static_cast<int>(workspace_query));
 
+  auto solve = [&](int first, int last) {
+    std::vector<float> workspace(static_cast<size_t>(workspace_length));
+    char job = jobz, triangle = uplo;
+    int size = order, leading = leading_dimension;
+    for (int id = first; id < last; ++id) {
+      const size_t offset = static_cast<size_t>(id) * nm * n;
+      int workspace_size = workspace_length;
+      int solve_info = 0;
+      ssyev_(&job, &triangle, &size, matrix.data() + offset, &leading,
+             eigenvalues.data() + static_cast<size_t>(id) * n,
+             workspace.data(), &workspace_size, &solve_info);
+      if (solve_info != 0) return false;
+    }
+    return true;
+  };
   const auto start = std::chrono::steady_clock::now();
-  for (int id = 0; id < batch; ++id) {
-    const size_t offset = static_cast<size_t>(id) * nm * n;
-    int workspace_size = static_cast<int>(workspace.size());
-    int solve_info = 0;
-    ssyev_(&jobz, &uplo, &order, matrix.data() + offset, &leading_dimension,
-           eigenvalues.data() + static_cast<size_t>(id) * n,
-           workspace.data(), &workspace_size, &solve_info);
-    if (solve_info != 0) return -1.0;
-  }
+  const bool ok = parallel ? cpu_parallel(batch, solve) : solve(0, batch);
+  if (!ok) return -1.0;
   return std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                        start).count();
 }
@@ -301,15 +344,19 @@ static int run_benchmark()
     accelerate_solve(test.batch, nm, test.n, original);
 
     double metal_best = 1.0e100;
+    double serial_best = 1.0e100;
     double accelerate_best = 1.0e100;
     for (int sample = 0; sample < 3; ++sample) {
       metal_best = std::min(metal_best,
           metal_solve(test.batch, nm, test.n, original));
+      serial_best = std::min(serial_best,
+          accelerate_solve(test.batch, nm, test.n, original, false));
       accelerate_best = std::min(accelerate_best,
           accelerate_solve(test.batch, nm, test.n, original));
     }
-    std::printf("N=%3d batch=%5d Metal=%.4fs Accelerate=%.4fs speedup=%.2fx\n",
-                test.n, test.batch, metal_best, accelerate_best,
+    std::printf("N=%3d batch=%5d Metal=%.4fs Accelerate-1core=%.4fs "
+                "Accelerate-all=%.4fs speedup=%.2fx\n",
+                test.n, test.batch, metal_best, serial_best, accelerate_best,
                 accelerate_best / metal_best);
   }
   return 0;
@@ -347,16 +394,19 @@ static int run_staged_benchmark()
     accelerate_solve(test.batch, nm, test.n, input);
 
     double staged_best = 1.0e100;
+    double serial_best = 1.0e100;
     double accelerate_best = 1.0e100;
     for (int sample = 0; sample < 3; ++sample) {
       staged_best = std::min(staged_best,
           staged_solve(test.batch, nm, test.n, input));
+      serial_best = std::min(serial_best,
+          accelerate_solve(test.batch, nm, test.n, input, false));
       accelerate_best = std::min(accelerate_best,
           accelerate_solve(test.batch, nm, test.n, input));
     }
-    std::printf("N=%3d batch=%2d Metal-staged=%.4fs Accelerate=%.4fs "
-                "speedup=%.2fx\n",
-                test.n, test.batch, staged_best, accelerate_best,
+    std::printf("N=%3d batch=%2d Metal-staged=%.4fs Accelerate-1core=%.4fs "
+                "Accelerate-all=%.4fs speedup=%.2fx\n",
+                test.n, test.batch, staged_best, serial_best, accelerate_best,
                 accelerate_best / staged_best);
   }
   return 0;
@@ -549,10 +599,16 @@ static int run_routing_test()
 {
   struct route { int n; int batch; };
   constexpr route routes[] = {
-      {7, 511},  {7, 512},  {8, 127},  {8, 128},  {15, 127}, {15, 128},
-      {16, 31},  {16, 32},  {16, 256}, {23, 31},  {23, 32},  {24, 15},
-      {24, 16},  {47, 15},  {47, 16},  {48, 7},   {48, 8},   {64, 7},
-      {64, 8},   {128, 7},  {256, 8}};
+      {7, 16384},   {8, 8192},   {8, 16384},  {9, 16384}, {10, 4095},
+      {10, 4096},   {11, 4096},  {12, 2047},  {12, 2048}, {15, 2048},
+      {16, 1023},
+      {16, 1024},   {17, 1024},  {18, 2047},  {18, 2048}, {19, 2048},
+      {20, 511},    {20, 512},   {31, 512},   {32, 255},  {32, 256},
+      {63, 256},    {64, 255},   {64, 256},   {79, 256},  {80, 255},
+      {111, 256},   {112, 511},  {112, 512},  {143, 512}, {144, 31},
+      {144, 32},    {287, 32},   {288, 127},  {288, 128}, {320, 255},
+      {320, 256},   {352, 256},
+      {512, 64}};
   std::mt19937 generator(314159);
   for (const route &test : routes) {
     const int n = test.n, batch = test.batch, nm = n + (n & 1);
@@ -726,18 +782,36 @@ static int run_complex_benchmark()
 }
 
 
+// Matrix sizes for the crossover grids: a comma-separated list such as
+// "12,20,40", or the default grid.
+static std::vector<int> crossover_sizes(int argc, char **argv)
+{
+  if (argc < 3) return {4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+  std::vector<int> sizes;
+  for (const char *p = argv[2]; *p != '\0';) {
+    char *end = nullptr;
+    const long n = std::strtol(p, &end, 10);
+    if (end == p || n < 2 || n > 512) return {};
+    sizes.push_back(static_cast<int>(n));
+    p = *end == ',' ? end + 1 : end;
+  }
+  return sizes;
+}
+
 // Times complex Jacobi, staged Metal, Accelerate cheev and cheevd over an
 // N x L grid
 // (best of 5 after one warm-up call), to place the routing crossover.
-static int run_complex_crossover_benchmark()
+static int run_complex_crossover_benchmark(const std::vector<int> &sizes)
 {
-  constexpr int sizes[] = {4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
-  constexpr int batches[] = {1, 2, 4, 8, 16, 32, 64, 128, 256};
+  constexpr int batches[] = {1,   2,   4,    8,    16,   32,    64,  128,
+                             256, 512, 1024, 2048, 4096, 8192, 16384};
   std::mt19937 generator(31415);
   std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
   std::puts("complex crossover: best of 5 (s); -1 = failed; winner last");
   for (const int n : sizes) {
     for (const int batch : batches) {
+      // Keep each cell to about 2^33 L*N^3 (N=256 stops at L=512).
+      if (static_cast<double>(batch) * n * n * n > 8.6e9) break;
       const int nm = n;
       std::vector<complex> input(static_cast<size_t>(batch) * nm * n);
       for (int id = 0; id < batch; ++id) {
@@ -801,23 +875,33 @@ static int run_complex_crossover_benchmark()
                                  : 3 * n));
           std::vector<int> iwork(static_cast<size_t>(
               divide_and_conquer ? std::max(1, integer_query) : 1));
-          for (int id = 0; id < batch; ++id) {
-            int lwork = static_cast<int>(work.size());
-            int lrwork = static_cast<int>(rwork.size());
-            int liwork = static_cast<int>(iwork.size());
-            auto *matrix = reinterpret_cast<__LAPACK_float_complex *>(
-                a + static_cast<size_t>(id) * nm * n);
-            float *values = w + static_cast<size_t>(id) * n;
-            if (divide_and_conquer)
-              cheevd_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
-                      &lwork, rwork.data(), &lrwork, iwork.data(), &liwork,
-                      &info);
-            else
-              cheev_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
-                     &lwork, rwork.data(), &info);
-            if (info != 0) return false;
-          }
-          return true;
+          // Each chunk solves with its own copy of the workspaces.
+          return cpu_parallel(batch, [&](int first, int last) {
+            std::vector<__LAPACK_float_complex> chunk_work = work;
+            std::vector<float> chunk_rwork = rwork;
+            std::vector<int> chunk_iwork = iwork;
+            char job = jobz, triangle = uplo;
+            int size = order, leading = lda;
+            for (int id = first; id < last; ++id) {
+              int lwork = static_cast<int>(work.size());
+              int lrwork = static_cast<int>(rwork.size());
+              int liwork = static_cast<int>(iwork.size());
+              int solve_info = 0;
+              auto *matrix = reinterpret_cast<__LAPACK_float_complex *>(
+                  a + static_cast<size_t>(id) * nm * n);
+              float *values = w + static_cast<size_t>(id) * n;
+              if (divide_and_conquer)
+                cheevd_(&job, &triangle, &size, matrix, &leading, values,
+                        chunk_work.data(), &lwork, chunk_rwork.data(), &lrwork,
+                        chunk_iwork.data(), &liwork, &solve_info);
+              else
+                cheev_(&job, &triangle, &size, matrix, &leading, values,
+                       chunk_work.data(), &lwork, chunk_rwork.data(),
+                       &solve_info);
+              if (solve_info != 0) return false;
+            }
+            return true;
+          });
         });
       };
       const double cheev = lapack(false);
@@ -840,14 +924,16 @@ static int run_complex_crossover_benchmark()
 // Times real Jacobi (N < 128 only), staged Metal, Accelerate ssyev and
 // ssyevd over an N x L grid (best of 5 after one warm-up call), to place the
 // routing crossover.
-static int run_real_crossover_benchmark()
+static int run_real_crossover_benchmark(const std::vector<int> &sizes)
 {
-  constexpr int sizes[] = {4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
-  constexpr int batches[] = {1, 2, 4, 8, 16, 32, 64, 128, 256};
+  constexpr int batches[] = {1,   2,   4,    8,    16,   32,    64,  128,
+                             256, 512, 1024, 2048, 4096, 8192, 16384};
   std::mt19937 generator(27182);
   std::puts("real crossover: best of 5 (s); -1 = not available");
   for (const int n : sizes) {
     for (const int batch : batches) {
+      // Keep each cell to about 2^33 L*N^3 (N=256 stops at L=512).
+      if (static_cast<double>(batch) * n * n * n > 8.6e9) break;
       const int nm = n;
       const std::vector<float> input =
           random_symmetric(generator, batch, nm, n, 1.0f);
@@ -893,20 +979,29 @@ static int run_real_crossover_benchmark()
           std::vector<float> work(static_cast<size_t>(
               std::max(1, static_cast<int>(size_query))));
           std::vector<int> iwork(static_cast<size_t>(std::max(1, isize_query)));
-          int lwork = static_cast<int>(work.size());
-          int liwork = static_cast<int>(iwork.size());
-          for (int id = 0; id < batch; ++id) {
-            float *matrix = a + static_cast<size_t>(id) * nm * n;
-            float *values = w + static_cast<size_t>(id) * n;
-            if (divide_and_conquer)
-              ssyevd_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
-                      &lwork, iwork.data(), &liwork, &info);
-            else
-              ssyev_(&jobz, &uplo, &order, matrix, &lda, values, work.data(),
-                     &lwork, &info);
-            if (info != 0) return false;
-          }
-          return true;
+          // Each chunk solves with its own copy of the workspaces.
+          return cpu_parallel(batch, [&](int first, int last) {
+            std::vector<float> chunk_work = work;
+            std::vector<int> chunk_iwork = iwork;
+            char job = jobz, triangle = uplo;
+            int size = order, leading = lda;
+            int lwork = static_cast<int>(work.size());
+            int liwork = static_cast<int>(iwork.size());
+            for (int id = first; id < last; ++id) {
+              int solve_info = 0;
+              float *matrix = a + static_cast<size_t>(id) * nm * n;
+              float *values = w + static_cast<size_t>(id) * n;
+              if (divide_and_conquer)
+                ssyevd_(&job, &triangle, &size, matrix, &leading, values,
+                        chunk_work.data(), &lwork, chunk_iwork.data(), &liwork,
+                        &solve_info);
+              else
+                ssyev_(&job, &triangle, &size, matrix, &leading, values,
+                       chunk_work.data(), &lwork, &solve_info);
+              if (solve_info != 0) return false;
+            }
+            return true;
+          });
         });
       };
       const double syev = lapack(false);
@@ -933,10 +1028,10 @@ static int run_complex_routing_test()
   };
   // Both sides of each automatic-routing threshold.
   constexpr route routes[] = {
-      {7, 255},   {7, 256},  {8, 127},   {8, 128},  {8, 256},   {15, 256},
-      {16, 31},   {16, 32},  {23, 32},   {24, 15},  {24, 16},   {47, 15},
-      {47, 16},   {48, 3},   {48, 4},    {127, 3},  {127, 4},   {128, 1},
-      {128, 2},   {256, 1},  {256, 2}};
+      {5, 16383},  {5, 16384}, {6, 8191},  {6, 8192},  {8, 2047},
+      {8, 2048},   {12, 1023}, {12, 1024}, {16, 511},  {16, 512},
+      {24, 255},   {24, 256},  {40, 127},  {40, 128},  {64, 63},
+      {64, 64},    {128, 31},  {128, 32},  {256, 31},  {256, 32}};
   for (const route &test : routes) {
     const int nm = test.n + (test.n & 1);
     std::vector<complex> matrix(
@@ -1927,10 +2022,22 @@ int main(int argc, char **argv)
     return run_jacobi_tuning();
   if (argc == 2 && std::string(argv[1]) == "bench-complex")
     return run_complex_benchmark();
-  if (argc == 2 && std::string(argv[1]) == "bench-real-crossover")
-    return run_real_crossover_benchmark();
-  if (argc == 2 && std::string(argv[1]) == "bench-complex-crossover")
-    return run_complex_crossover_benchmark();
+  if ((argc == 2 || argc == 3) && std::string(argv[1]) == "bench-real-crossover") {
+    const std::vector<int> sizes = crossover_sizes(argc, argv);
+    if (sizes.empty()) {
+      std::fprintf(stderr, "sizes: comma-separated N in 2..512\n");
+      return 1;
+    }
+    return run_real_crossover_benchmark(sizes);
+  }
+  if ((argc == 2 || argc == 3) && std::string(argv[1]) == "bench-complex-crossover") {
+    const std::vector<int> sizes = crossover_sizes(argc, argv);
+    if (sizes.empty()) {
+      std::fprintf(stderr, "sizes: comma-separated N in 2..512\n");
+      return 1;
+    }
+    return run_complex_crossover_benchmark(sizes);
+  }
   if (argc == 2 && std::string(argv[1]) == "test-complex-routing")
     return run_complex_routing_test();
   const bool staged = argc == 2 && std::string(argv[1]) == "staged";

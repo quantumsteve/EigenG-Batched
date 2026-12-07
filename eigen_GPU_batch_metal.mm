@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "eigen_GPU_batch.h"
@@ -201,6 +203,46 @@ int set_status(const int status, const int matrix = -1)
   last_status = status;
   last_matrix = status == EIGENG_ERROR_CONVERGENCE ? matrix : -1;
   return status;
+}
+
+// Solves matrices [0, L) on the CPU cores: the batch is split into
+// contiguous chunks (about four per core, so the slower efficiency cores do
+// not hold up the end) that GCD runs concurrently. solve(first, last) owns
+// its workspace, stops at its first failure and returns {index, info}, or
+// {-1, 0} on success. Returns the failure with the lowest matrix index.
+struct accelerate_failure {
+  int matrix;
+  int info;
+};
+
+template <class Solve>
+accelerate_failure accelerate_parallel(const int L, const Solve &solve)
+{
+  const int cores =
+      std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  const int target_chunks = std::max(1, std::min(L, 4 * cores));
+  const int chunk = (L + target_chunks - 1) / target_chunks;
+  const int chunks = (L + chunk - 1) / chunk;
+  if (chunks == 1) return solve(0, L);
+  std::mutex failure_mutex;
+  accelerate_failure failure = {-1, 0};
+  // Blocks copy what they capture: share the solver, lock and result by
+  // pointer.
+  const Solve *const solver = &solve;
+  std::mutex *const lock_pointer = &failure_mutex;
+  accelerate_failure *const failure_pointer = &failure;
+  dispatch_apply(static_cast<size_t>(chunks), DISPATCH_APPLY_AUTO,
+                 ^(size_t k) {
+    const int first = static_cast<int>(k) * chunk;
+    const accelerate_failure result =
+        (*solver)(first, std::min(L, first + chunk));
+    if (result.matrix < 0) return;
+    std::lock_guard<std::mutex> lock(*lock_pointer);
+    if (failure_pointer->matrix < 0 ||
+        result.matrix < failure_pointer->matrix)
+      *failure_pointer = result;
+  });
+  return failure;
 }
 
 NSError *make_error(const NSInteger code, NSString *message)
@@ -1151,27 +1193,41 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
       return;
     }
   }
-  // Automatic routing (measured on an M5 Pro with bench-real-crossover):
-  // Accelerate for small batches, Metal Jacobi for N < 8 in very large
-  // batches, staged Metal otherwise. Since the blocked back transformation
-  // and batch-sized Householder threadgroups, staged beats Jacobi from N=8
-  // (N=8/L=128: 0.21 ms against 0.25 ms; N=24/L=1024: 1.1 ms against
-  // 2.0 ms) and Accelerate from L=16 at N=24..47 and L=8 at N >= 48
-  // (N=48/L=8: 0.51 ms against 0.59 ms). Accelerate keeps L <= 4 (N=512/L=4:
-  // 33 ms against 37 ms). With EIGENG_METAL_CUTOFF or
-  // EIGENG_METAL_MIN_BATCH set, staged Metal is used at or above the given
-  // size and batch, and Jacobi (N < 128) or Accelerate (N >= 128) otherwise.
+  // Automatic routing (measured on an M5 Pro with bench-real-crossover,
+  // Accelerate running one matrix per core): staged Metal from the batch
+  // at which it beats Accelerate at every larger batch measured, Accelerate
+  // otherwise. Metal Jacobi never wins against all-core Accelerate
+  // (N=4/L=16384: 0.70x), nor does Metal of any kind below N=8. Staged
+  // wins from L=16384 at N=8..9 (N=8: 1.18x; 1.02x at L=8192), L=4096 at
+  // N=10..11 (1.09x; 1.03x..1.06x at L=2048), L=2048 at
+  // N=12 (1.11x; 1.00x at L=1024), L=1024 at N=16 (1.11x), L=2048 at
+  // N=19 (1.39x; 0.93x at L=1024), L=512 at N=20..31, L=256 at N=32..111
+  // (N=64: 0.99x at L=128, 1.15x at L=256), L=512 at N=112..143
+  // (N=128/L=512: 1.01x), L=32 at N=144..287 (N=256/L=32: 1.17x), L=128 at
+  // N=288..319 and L=256 at N=320..351. From N=352 Accelerate wins again at
+  // every batch measured (N=384/L=128: 0.80x; N=512/L=64: 0.63x). N=9, 13..15,
+  // 17..18, 21..31 and 33..111 are interpolated between measured sizes.
+  // With EIGENG_METAL_CUTOFF or EIGENG_METAL_MIN_BATCH set, staged Metal is
+  // used at or above the given size and batch, and Jacobi (N < 128) or
+  // Accelerate (N >= 128) otherwise.
   enum class real_route { staged, jacobi, accelerate };
   real_route route;
   if (automatic_policy) {
-    if (n < 8) {
-      route = L >= 512 ? real_route::jacobi : real_route::accelerate;
-    } else {
-      const int staged_batch =
-          n < 16 ? 128 : n < 24 ? 32 : n < 48 ? 16 : 8;
-      route = L >= staged_batch ? real_route::staged
-                                : real_route::accelerate;
-    }
+    const int staged_batch =
+        n < 8     ? INT32_MAX
+        : n < 10  ? 16384
+        : n < 12  ? 4096
+        : n < 16  ? 2048
+        : n < 18  ? 1024
+        : n < 20  ? 2048
+        : n < 32  ? 512
+        : n < 112 ? 256
+        : n < 144 ? 512
+        : n < 288 ? 32
+        : n < 320 ? 128
+        : n < 352 ? 256
+                  : INT32_MAX;
+    route = L >= staged_batch ? real_route::staged : real_route::accelerate;
   } else if (n >= staged_cutoff && L >= staged_minimum_batch) {
     route = real_route::staged;
   } else {
@@ -1215,35 +1271,47 @@ eigen_GPU_batch_FP(const int L, const int nm, const int n, const int m,
                    info);
       return;
     }
-    std::vector<float> lapack_workspace(
-        static_cast<size_t>(std::max(1, static_cast<int>(workspace_size))));
-    std::vector<int> integer_workspace(
-        static_cast<size_t>(std::max(1, integer_workspace_size)));
-    for (int batch = 0; batch < L; ++batch) {
-      int lapack_workspace_size =
-          static_cast<int>(lapack_workspace.size());
-      int integer_size = static_cast<int>(integer_workspace.size());
-      float *matrix = a + static_cast<size_t>(batch) * nm * n;
-      info = 0;
-      if (divide_and_conquer) {
-        ssyevd_(&jobz, &uplo, &order, matrix, &leading_dimension,
-                eigenvalues.data(), lapack_workspace.data(),
-                &lapack_workspace_size, integer_workspace.data(),
-                &integer_size, &info);
-      } else {
-        ssyev_(&jobz, &uplo, &order, matrix, &leading_dimension,
-               eigenvalues.data(), lapack_workspace.data(),
-               &lapack_workspace_size, &info);
-      }
-      if (info != 0) {
-        // info > 0: the LAPACK iteration failed to converge.
-        set_status(info > 0 ? EIGENG_ERROR_CONVERGENCE
-                            : EIGENG_ERROR_ARGUMENT, batch);
-        std::fprintf(stderr, "EigenG Accelerate error: solve %d\n", info);
-        return;
-      }
-      std::copy(eigenvalues.begin(), eigenvalues.begin() + m,
-                w + static_cast<size_t>(batch) * m);
+    const int lapack_workspace_length =
+        std::max(1, static_cast<int>(workspace_size));
+    const int integer_workspace_length = std::max(1, integer_workspace_size);
+    const accelerate_failure failure = accelerate_parallel(
+        L, [&](const int first, const int last) -> accelerate_failure {
+          std::vector<float> lapack_workspace(
+              static_cast<size_t>(lapack_workspace_length));
+          std::vector<int> integer_workspace(
+              static_cast<size_t>(integer_workspace_length));
+          std::vector<float> values(static_cast<size_t>(n));
+          char job = jobz;
+          char triangle = uplo;
+          int size = n;
+          int leading = nm;
+          for (int batch = first; batch < last; ++batch) {
+            int lapack_size = lapack_workspace_length;
+            int integer_size = integer_workspace_length;
+            float *matrix = a + static_cast<size_t>(batch) * nm * n;
+            int solve_info = 0;
+            if (divide_and_conquer) {
+              ssyevd_(&job, &triangle, &size, matrix, &leading,
+                      values.data(), lapack_workspace.data(), &lapack_size,
+                      integer_workspace.data(), &integer_size, &solve_info);
+            } else {
+              ssyev_(&job, &triangle, &size, matrix, &leading,
+                     values.data(), lapack_workspace.data(), &lapack_size,
+                     &solve_info);
+            }
+            if (solve_info != 0) return {batch, solve_info};
+            std::copy(values.begin(), values.begin() + m,
+                      w + static_cast<size_t>(batch) * m);
+          }
+          return {-1, 0};
+        });
+    if (failure.matrix >= 0) {
+      // info > 0: the LAPACK iteration failed to converge.
+      set_status(failure.info > 0 ? EIGENG_ERROR_CONVERGENCE
+                                  : EIGENG_ERROR_ARGUMENT, failure.matrix);
+      std::fprintf(stderr, "EigenG Accelerate error: solve %d\n",
+                   failure.info);
+      return;
     }
     set_status(EIGENG_SUCCESS);
     return;
@@ -1390,25 +1458,27 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
       complex_policy != nullptr &&
       (std::strcmp(complex_policy, "0") == 0 ||
        std::strcmp(complex_policy, "false") == 0);
-  // Automatic routing (measured on an M5 Pro with bench-complex-crossover):
-  // Metal Jacobi for N < 8 in very large batches, staged Metal for batches
-  // large enough to fill the GPU, Accelerate otherwise. Since the fused
-  // complex Householder and blocked back transformation, staged is 1.5x-2x
-  // faster than Jacobi from N=8 (N=8/L=1024: 0.59 ms against 1.06 ms) and
-  // ties it at N=4; it beats Accelerate from L=4 at N=48..127
-  // (N=64/L=4: 0.81 ms against 0.98 ms) and from L=2 at N >= 128
-  // (N=128/L=2: 2.34 ms against 2.53 ms). Accelerate keeps L=1 (N=512:
-  // 39 ms against 42 ms) and N=96/L=2.
-  const bool automatic_jacobi = n < 8 && L >= 256;
-  const bool automatic_staged =
-      !automatic_jacobi &&
-      ((n >= 8 && n < 16 && L >= 128) || (n >= 16 && n < 24 && L >= 32) ||
-       (n >= 24 && n < 48 && L >= 16) || (n >= 48 && n < 128 && L >= 4) ||
-       (n >= 128 && L >= 2));
+  // Automatic routing (measured on an M5 Pro with bench-complex-crossover,
+  // Accelerate running one matrix per core): staged Metal from the batch
+  // at which it beats Accelerate at every larger batch, Accelerate
+  // otherwise. Metal Jacobi never wins against all-core Accelerate. Staged
+  // wins from L=16384 at N=4 (1.02x), L=8192 at N=6..7, L=2048 at N=8..11,
+  // L=1024 at N=12..15, L=512 at N=16..23, L=256 at N=24..39, L=128 at
+  // N=40..63, L=64 at N=64..127 and L=32 from N=128 (N=128/L=32: 1.06x;
+  // N=256/L=32: 1.29x; N=512/L=32: 1.37x; N=512 already wins from L=16).
+  // EIGENG_COMPLEX_STAGED forces staged (1) or Jacobi (0).
+  const int staged_batch = n < 6    ? 16384
+                           : n < 8   ? 8192
+                           : n < 12  ? 2048
+                           : n < 16  ? 1024
+                           : n < 24  ? 512
+                           : n < 40  ? 256
+                           : n < 64  ? 128
+                           : n < 128 ? 64
+                                     : 32;
   const bool use_staged =
-      force_staged || (complex_policy == nullptr && automatic_staged);
-  const bool use_jacobi =
-      force_jacobi || (complex_policy == nullptr && automatic_jacobi);
+      force_staged || (complex_policy == nullptr && L >= staged_batch);
+  const bool use_jacobi = force_jacobi;
   if (use_staged && !force_jacobi) {
     const int status =
         eigen_GPU_batch_CP_staged(L, nm, n, m, a, w);
@@ -1420,9 +1490,10 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
   }
   if (!use_jacobi) {
     // Upper triangle only; LAPACK ignores the imaginary part of the
-    // diagonal. cheev and cheevd (divide and conquer) are within about 10%
-    // of each other at N=32; cheevd is 1.2x-1.5x faster from N=48.
-    const bool divide_and_conquer = n >= 48;
+    // diagonal. cheevd (divide and conquer) is 1.07x faster than cheev at
+    // N=32 and 1.2x-1.5x from N=48 (one matrix per core, all batches);
+    // cheev is 5%-10% faster below N=32.
+    const bool divide_and_conquer = n >= 32;
     char jobz = 'V';
     char uplo = 'U';
     int order = n;
@@ -1450,41 +1521,55 @@ eigen_GPU_batch_CP(const int L, const int nm, const int n, const int m,
                    info);
       return;
     }
-    std::vector<__LAPACK_float_complex> lapack_workspace(static_cast<size_t>(
-        std::max(1, static_cast<int>(
-                        reinterpret_cast<const float *>(&workspace_size)[0]))));
-    std::vector<float> real_workspace =
-        divide_and_conquer
-            ? std::vector<float>(static_cast<size_t>(
-                  std::max(1, static_cast<int>(real_workspace_size))))
-            : std::move(cheev_real_workspace);
-    std::vector<int> integer_workspace(
-        static_cast<size_t>(std::max(1, integer_workspace_size)));
-    for (int batch = 0; batch < L; ++batch) {
-      int lapack_workspace_size = static_cast<int>(lapack_workspace.size());
-      int real_size = static_cast<int>(real_workspace.size());
-      int integer_size = static_cast<int>(integer_workspace.size());
-      auto *matrix = reinterpret_cast<__LAPACK_float_complex *>(
-          a + static_cast<size_t>(batch) * nm * n);
-      info = 0;
-      if (divide_and_conquer) {
-        cheevd_(&jobz, &uplo, &order, matrix, &leading_dimension,
-                eigenvalues.data(), lapack_workspace.data(),
-                &lapack_workspace_size, real_workspace.data(), &real_size,
-                integer_workspace.data(), &integer_size, &info);
-      } else {
-        cheev_(&jobz, &uplo, &order, matrix, &leading_dimension,
-               eigenvalues.data(), lapack_workspace.data(),
-               &lapack_workspace_size, real_workspace.data(), &info);
-      }
-      if (info != 0) {
-        set_status(info > 0 ? EIGENG_ERROR_CONVERGENCE
-                            : EIGENG_ERROR_ARGUMENT, batch);
-        std::fprintf(stderr, "EigenG Accelerate error: solve %d\n", info);
-        return;
-      }
-      std::copy(eigenvalues.begin(), eigenvalues.begin() + m,
-                w + static_cast<size_t>(batch) * m);
+    const int lapack_workspace_length = std::max(
+        1, static_cast<int>(
+               reinterpret_cast<const float *>(&workspace_size)[0]));
+    const int real_workspace_length =
+        divide_and_conquer ? std::max(1, static_cast<int>(real_workspace_size))
+                           : std::max(1, 3 * n - 2);
+    const int integer_workspace_length = std::max(1, integer_workspace_size);
+    const accelerate_failure failure = accelerate_parallel(
+        L, [&](const int first, const int last) -> accelerate_failure {
+          std::vector<__LAPACK_float_complex> lapack_workspace(
+              static_cast<size_t>(lapack_workspace_length));
+          std::vector<float> real_workspace(
+              static_cast<size_t>(real_workspace_length));
+          std::vector<int> integer_workspace(
+              static_cast<size_t>(integer_workspace_length));
+          std::vector<float> values(static_cast<size_t>(n));
+          char job = jobz;
+          char triangle = uplo;
+          int size = n;
+          int leading = nm;
+          for (int batch = first; batch < last; ++batch) {
+            int lapack_size = lapack_workspace_length;
+            int real_size = real_workspace_length;
+            int integer_size = integer_workspace_length;
+            auto *matrix = reinterpret_cast<__LAPACK_float_complex *>(
+                a + static_cast<size_t>(batch) * nm * n);
+            int solve_info = 0;
+            if (divide_and_conquer) {
+              cheevd_(&job, &triangle, &size, matrix, &leading,
+                      values.data(), lapack_workspace.data(), &lapack_size,
+                      real_workspace.data(), &real_size,
+                      integer_workspace.data(), &integer_size, &solve_info);
+            } else {
+              cheev_(&job, &triangle, &size, matrix, &leading,
+                     values.data(), lapack_workspace.data(), &lapack_size,
+                     real_workspace.data(), &solve_info);
+            }
+            if (solve_info != 0) return {batch, solve_info};
+            std::copy(values.begin(), values.begin() + m,
+                      w + static_cast<size_t>(batch) * m);
+          }
+          return {-1, 0};
+        });
+    if (failure.matrix >= 0) {
+      set_status(failure.info > 0 ? EIGENG_ERROR_CONVERGENCE
+                                  : EIGENG_ERROR_ARGUMENT, failure.matrix);
+      std::fprintf(stderr, "EigenG Accelerate error: solve %d\n",
+                   failure.info);
+      return;
     }
     set_status(EIGENG_SUCCESS);
     return;

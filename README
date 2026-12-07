@@ -334,17 +334,26 @@ Makefile:
 
   The backend selects among a cyclic-Jacobi Metal solver, a staged
   Householder/QL Metal solver, and Accelerate LAPACK (ssyev below N=32,
-  ssyevd from N=32). Without overrides, real matrices use Metal Jacobi for
-  N<8 with L>=512; staged Metal for 8<=N<16 with L>=128, 16<=N<24 with
-  L>=32, 24<=N<48 with L>=16 and N>=48 with L>=8; and Accelerate
-  otherwise. These thresholds were measured on an Apple M5 Pro with
-  `make TARGET=METAL bench-real-crossover`, which times all four solvers
-  over an N x L grid; the first measured rule replaced one that was on
-  average 14x slower than the fastest solver over that grid (up to 200x
-  for single small matrices). After the blocked back transformation and
-  batch-sized Householder threadgroups, staged Metal took over 8<=N<=24
-  from Jacobi (N=24/L=1024: 1.1 ms against 2.0 ms) and moved down to L=16
-  for 24<=N<32 and L=8 for 48<=N<64.
+  ssyevd from N=32). The Accelerate route solves one matrix per CPU core:
+  the batch is split into contiguous chunks, about four per core, that GCD
+  runs concurrently, each with its own LAPACK workspace. That is 7x-15x
+  faster than one core for N<=128 on an Apple M5 Pro (6 performance and 12
+  efficiency cores); a single N=512 matrix gains nothing. Without
+  overrides, real matrices use staged Metal for 8<=N<10 with L>=16384,
+  10<=N<12 with L>=4096, 12<=N<16 with L>=2048, 16<=N<18 with L>=1024,
+  18<=N<20 with L>=2048, 20<=N<32 with L>=512, 32<=N<112 with L>=256,
+  112<=N<144 with L>=512, 144<=N<288 with L>=32, 288<=N<320 with L>=128
+  and 320<=N<352 with L>=256; and Accelerate otherwise, including every
+  batch below N=8 and from N=352. Metal Jacobi never beats all-core
+  Accelerate (N=4/L=16384: 1.4x slower), so automatic routing no longer
+  selects it. These
+  thresholds were measured with `make TARGET=METAL bench-real-crossover`,
+  which times all four solvers over an N x L grid up to L=16384 (cells
+  above about 2^33 L*N^3 are skipped); `./a.out-metal bench-real-crossover
+  12,20,40` measures other sizes. At each N the threshold is the smallest
+  batch from which staged Metal wins at every larger batch measured; near
+  it the two are within a few percent, and staged is at most 1.6x faster
+  (N=24..48, large L), 2.6x at N=144.
   The implementation supports N <= 512 and computes all
   eigenvalues/eigenvectors in ascending eigenvalue order. Only the upper
   triangle of a real matrix is referenced, on every route; the strictly lower
@@ -354,17 +363,18 @@ Makefile:
   upper triangle is read, diagonal imaginary parts are ignored, and returned
   eigenvalues are real float.
   Complex matrices are routed among the staged Householder/QL Metal
-  solver, Metal Jacobi, and Accelerate (cheev below N=48, cheevd from N=48;
-  cheevd is 1.2x-1.5x faster there). Without overrides, Metal Jacobi is
-  selected for N<8 with L>=256; staged Metal for 8<=N<16 with L>=128,
-  16<=N<24 with L>=32, 24<=N<48 with L>=16, 48<=N<128 with L>=4 and
-  N>=128 with L>=2; Accelerate otherwise. These thresholds were measured
-  on an Apple M5 Pro with `make TARGET=METAL bench-complex-crossover`,
-  which times all four solvers over an N x L grid. After the fused complex
-  Householder and blocked back transformation, staged Metal took over
-  8<=N<16 from Jacobi (1.5x-2x faster) and moved down to L=4 for
-  48<=N<96 and L=2 for 128<=N<256; Accelerate still wins at L=1. Set EIGENG_COMPLEX_STAGED=1 to force
-  staged Metal or 0 to force Jacobi.
+  solver, Metal Jacobi, and Accelerate (cheev below N=32, cheevd from N=32;
+  cheevd is 1.07x faster at N=32 and 1.2x-1.5x faster from N=48), with
+  Accelerate again running one matrix per core. Without overrides, staged
+  Metal is selected for N<6 with L>=16384, 6<=N<8 with L>=8192, 8<=N<12
+  with L>=2048, 12<=N<16 with L>=1024, 16<=N<24 with L>=512, 24<=N<40
+  with L>=256, 40<=N<64 with L>=128, 64<=N<128 with L>=64 and N>=128 with
+  L>=32; Accelerate otherwise. Metal Jacobi never beats all-core
+  Accelerate and is not selected automatically. These thresholds were
+  measured on an Apple M5 Pro with `make TARGET=METAL
+  bench-complex-crossover`, which times all four solvers over an N x L
+  grid; staged Metal is up to 2.5x faster than Accelerate (N=96, large L).
+  Set EIGENG_COMPLEX_STAGED=1 to force staged Metal or 0 to force Jacobi.
   The staged complex solver reduces the Hermitian matrix to a real
   tridiagonal one with reflectors H = I - beta u u^H (beta real) and a
   Hermitian rank-2 update, solves it with the real QL kernel, and applies
